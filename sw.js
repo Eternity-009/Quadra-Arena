@@ -4,7 +4,7 @@
  * uses stale-while-revalidate for smooth updates, and auto-cleans old caches.
  */
 
-const CACHE_NAME = 'quadra-arena-v2.8.0';
+const CACHE_NAME = 'quadra-arena-v2.8.1';
 const CORE_ASSETS = [
   './',
   './index.html',
