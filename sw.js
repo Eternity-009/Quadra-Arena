@@ -1,10 +1,10 @@
 /**
- * QUADRA ARENA v2.8.2 — Production Offline-First Service Worker
+ * QUADRA ARENA v2.8.0 — Production Offline-First Service Worker
  * Precaches all app shell & game modules (including i18n.js & vocabData.js),
  * uses stale-while-revalidate for smooth updates, and auto-cleans old caches.
  */
 
-const CACHE_NAME = 'quadra-arena-v2.8.2';
+const CACHE_NAME = 'quadra-arena-v2.9.0';
 const CORE_ASSETS = [
   './',
   './index.html',
