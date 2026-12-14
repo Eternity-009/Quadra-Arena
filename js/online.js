@@ -1,8 +1,8 @@
 /**
- * QUADRA ARENA v2.8.1 — Online Multiplayer & Leaderboard Integration (Firebase Auth + RTDB)
+ * QUADRA ARENA v2.9.0 — Real-Time Online Multiplayer & Leaderboard (Firebase Auth + RTDB)
  * - Pre-configured with Quadra Arena Singapore Realtime Database (zero user setup)
+ * - Full room lifecycle: create, join, live lobby sync, start/rematch, moves, emotes, leave
  * - Graceful "Rooms Busy" safeguard when free-tier concurrent slots are full or network times out
- * - Auto-cleanup of abandoned waiting rooms on disconnect
  */
 
 const CONFIG_STORAGE_KEY = 'qa_firebase_config';
@@ -20,8 +20,8 @@ export const DEFAULT_FIREBASE_CONFIG = {
 
 export const FRIENDLY_EMOTES = [
   { id: 'gg', label: 'GG!', icon: '🤝' },
-  { id: 'nice', label: 'Nice Move!', icon: '⚡' },
-  { id: 'fire', label: 'On Fire!', icon: '🔥' },
+  { id: 'nice', label: 'Nice!', icon: '⚡' },
+  { id: 'fire', label: 'Fire!', icon: '🔥' },
   { id: 'rematch', label: 'Rematch?', icon: '⚔️' },
   { id: 'glhf', label: 'GL HF!', icon: '🎯' },
 ];
@@ -157,7 +157,7 @@ export class OnlineMultiplayerService {
     }
   }
 
-  async createRoom({ gameMode, hostProfile, timeAttackSec = 0, dotDashDots = 4 }) {
+  async createRoom({ gameMode, hostProfile, config = {} }) {
     const conn = await this.connect();
     if (!conn.connected) return { ok: false, busy: Boolean(conn.busy), error: conn.reason };
 
@@ -170,32 +170,34 @@ export class OnlineMultiplayerService {
         code,
         gameMode,
         status: 'waiting',
+        matchSeq: 0,
         createdAt: serverTimestamp(),
         expiresAt: Date.now() + 2 * 60 * 60 * 1000,
-        config: { timeAttackSec, dotDashDots },
+        config: {
+          tttVariant: config.tttVariant || 'classic',
+          dotDashRows: config.dotDashRows || 5,
+          dotDashCols: config.dotDashCols || 4,
+          difficulty: config.difficulty || 'medium',
+        },
         players: {
           host: {
             uid: this.user.uid,
-            playerId: hostProfile.playerId,
-            displayName: hostProfile.displayName,
-            mascotId: hostProfile.mascotId,
+            playerId: hostProfile.playerId || 'QA-HOST',
+            displayName: hostProfile.displayName || 'Host',
+            mascotId: hostProfile.mascotId || 'sakura_chan',
             ready: true,
             connected: true,
           },
         },
         turnUid: this.user.uid,
-        moves: {},
-        emotes: {},
-        rematchVotes: {},
       };
 
       await withTimeout(set(roomRef, roomData));
-      // Auto-remove room if host disconnects before anyone starts, keeping DB clean
       onDisconnect(ref(this.db, `rooms/${code}/players/host/connected`)).set(false);
 
       this.currentRoomCode = code;
       this.currentRole = 'host';
-      return { ok: true, code, role: 'host' };
+      return { ok: true, code, role: 'host', room: roomData };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
       return { ok: false, error: err?.message || 'CREATE_FAILED' };
@@ -219,34 +221,85 @@ export class OnlineMultiplayerService {
       if (room.expiresAt && Date.now() > room.expiresAt) {
         return { ok: false, error: 'ROOM_EXPIRED' };
       }
+      if (room.players?.host?.uid === this.user.uid) {
+        this.currentRoomCode = cleanCode;
+        this.currentRole = 'host';
+        return { ok: true, code: cleanCode, role: 'host', room };
+      }
       if (room.players?.guest && room.players.guest.uid !== this.user.uid) {
         return { ok: false, error: 'ROOM_FULL' };
       }
 
-      await withTimeout(
-        update(ref(this.db, `rooms/${cleanCode}/players/guest`), {
-          uid: this.user.uid,
-          playerId: guestProfile.playerId,
-          displayName: guestProfile.displayName,
-          mascotId: guestProfile.mascotId,
-          ready: false,
-          connected: true,
-        })
-      );
+      const guestData = {
+        uid: this.user.uid,
+        playerId: guestProfile.playerId || 'QA-GUEST',
+        displayName: guestProfile.displayName || 'Challenger',
+        mascotId: guestProfile.mascotId || 'shiba_kun',
+        ready: true,
+        connected: true,
+      };
+
+      await withTimeout(update(ref(this.db, `rooms/${cleanCode}/players/guest`), guestData));
       onDisconnect(ref(this.db, `rooms/${cleanCode}/players/guest/connected`)).set(false);
 
       this.currentRoomCode = cleanCode;
       this.currentRole = 'guest';
-      return { ok: true, code: cleanCode, role: 'guest', room };
+      return {
+        ok: true,
+        code: cleanCode,
+        role: 'guest',
+        room: { ...room, players: { ...(room.players || {}), guest: guestData } },
+      };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
       return { ok: false, error: err?.message || 'JOIN_FAILED' };
     }
   }
 
+  async startOnlineMatch(code, { gameMode, config, questions = null, matchSeq = 1 } = {}) {
+    if (!this.db || !this.sdk || !code) return { ok: false, error: 'NOT_CONNECTED' };
+    try {
+      const { ref, update, serverTimestamp } = this.sdk.dbMod;
+      const patch = {
+        status: 'playing',
+        matchSeq,
+        moves: null,
+        startedAt: serverTimestamp(),
+      };
+      if (gameMode) patch.gameMode = gameMode;
+      if (config) patch.config = config;
+      patch.questions = questions ? JSON.parse(JSON.stringify(questions)) : null;
+      await withTimeout(update(ref(this.db, `rooms/${code}`), patch));
+      return { ok: true };
+    } catch (err) {
+      if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
+      return { ok: false, error: err?.message || 'START_FAILED' };
+    }
+  }
+
+  async leaveRoom() {
+    const code = this.currentRoomCode;
+    const role = this.currentRole;
+    if (this._unsubRoom) {
+      try { this._unsubRoom(); } catch {}
+      this._unsubRoom = null;
+    }
+    this.currentRoomCode = null;
+    this.currentRole = null;
+    if (code && role && this.db && this.sdk) {
+      try {
+        const { ref, update } = this.sdk.dbMod;
+        await update(ref(this.db, `rooms/${code}/players/${role}`), { connected: false });
+      } catch {}
+    }
+  }
+
   subscribeRoom(code, callback) {
     if (!this.db || !this.sdk) return () => {};
-    if (this._unsubRoom) this._unsubRoom();
+    if (this._unsubRoom) {
+      try { this._unsubRoom(); } catch {}
+      this._unsubRoom = null;
+    }
 
     const { ref, onValue } = this.sdk.dbMod;
     const roomRef = ref(this.db, `rooms/${code}`);
@@ -267,10 +320,11 @@ export class OnlineMultiplayerService {
   async submitMove(code, movePayload) {
     if (!this.db || !this.user) return false;
     const { ref, push, serverTimestamp } = this.sdk.dbMod;
+    const cleanPayload = JSON.parse(JSON.stringify(movePayload));
     await push(ref(this.db, `rooms/${code}/moves`), {
       uid: this.user.uid,
       role: this.currentRole,
-      payload: movePayload,
+      payload: cleanPayload,
       ts: serverTimestamp(),
     });
     return true;

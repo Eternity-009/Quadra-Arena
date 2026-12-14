@@ -34,7 +34,7 @@ import { DotDashGame } from './games/dotDash.js';
 import { LANGUAGES, setLanguage, getLanguage, cycleLanguage, t } from './i18n.js';
 import { MathBlitzGame, setMathExpansion, getMathStats } from './games/mathBlitz.js';
 import { LexiDuelGame, setVocabExpansion, getVocabStats } from './games/lexiDuel.js';
-import { onlineService } from './online.js';
+import { onlineService, FRIENDLY_EMOTES } from './online.js';
 
 const appState = {
   view: 'home',
@@ -65,6 +65,23 @@ const appState = {
   onlineTab: 'rooms',
   onlineBusy: false,
   leaderboardFilter: 'global',
+  online: {
+    active: false,
+    room: null,
+    role: null,
+    myPlayerIdx: 0,
+    matchSeq: 0,
+    processedMoves: new Set(),
+    processedEmotes: new Set(),
+    emotesInitialized: false,
+    quizDeck: [],
+    quizRoundIdx: 0,
+    quizRoundSolved: new Set(),
+    createGame: GAME_MODES.TIC_TAC_TOE,
+    createTttVariant: 'classic',
+    createDotDash: '5x4',
+    createDifficulty: 'medium',
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -193,7 +210,10 @@ function renderChrome() {
 
 function navigate(view) {
   soundManager.playClick();
-  if (view !== 'play') cleanupActiveMatch();
+  if (view !== 'play') {
+    cleanupActiveMatch();
+    appState.online.active = false;
+  }
   appState.view = view;
   document.addEventListener('pointerdown', () => soundManager.unlock(), { once: true });
   renderChrome();
@@ -427,12 +447,15 @@ function renderSetup() {
  * VIEW 3: ACTIVE GAMEPLAY ARENA
  * ============================================================================ */
 
-function startMatch(mode) {
+function startMatch(mode, isOnline = false) {
   cleanupActiveMatch();
-  appState.matchConfig.p1Mascot = profileManager.profile.mascotId;
-  if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
-    const rivalPool = MASCOT_LIST.filter((m) => m.id !== appState.matchConfig.p1Mascot);
-    appState.matchConfig.p2Mascot = rivalPool[Math.floor(Math.random() * rivalPool.length)].id;
+  if (!isOnline) {
+    appState.online.active = false;
+    appState.matchConfig.p1Mascot = profileManager.profile.mascotId;
+    if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
+      const rivalPool = MASCOT_LIST.filter((m) => m.id !== appState.matchConfig.p1Mascot);
+      appState.matchConfig.p2Mascot = rivalPool[Math.floor(Math.random() * rivalPool.length)].id;
+    }
   }
   appState.selectedGame = mode;
   appState.view = 'play';
@@ -539,6 +562,13 @@ function advanceLexiRoundNow() {
     return;
   }
   if (!game) return;
+  if (appState.online.active && appState.online.quizDeck.length > 0) {
+    appState.online.quizRoundIdx = (appState.online.quizRoundIdx + 1) % appState.online.quizDeck.length;
+    game.currentQuestion = appState.online.quizDeck[appState.online.quizRoundIdx];
+    game.round = appState.online.quizRoundIdx + 1;
+    render();
+    return;
+  }
   game.nextQuestion();
   if (appState.matchConfig.vsAI) startSoloQuizRoundTimer();
   render();
@@ -578,8 +608,17 @@ function renderPlayView() {
   const p = profileManager.profile;
   const game = appState.activeGame;
 
+  const isOnline = appState.online.active && Boolean(appState.online.room);
+  const onlineRoom = appState.online.room;
   const isSplitQuiz = mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL;
-  const p2Label = cfg.vsAI ? `${getMascot(cfg.p2Mascot).name} AI` : 'Player 2';
+  const p1Label = isOnline
+    ? `${onlineRoom?.players?.host?.displayName || 'Host'}${appState.online.myPlayerIdx === 0 ? ' (You)' : ''}`
+    : p.displayName;
+  const p2Label = isOnline
+    ? `${onlineRoom?.players?.guest?.displayName || 'Guest'}${appState.online.myPlayerIdx === 1 ? ' (You)' : ''}`
+    : cfg.vsAI
+      ? `${getMascot(cfg.p2Mascot).name} AI`
+      : 'Player 2';
   const headerTitle =
     mode === GAME_MODES.TIC_TAC_TOE
       ? `${meta.name} · ${TTT_VARIANTS.find((v) => v.id === cfg.tttVariant)?.label}`
@@ -587,7 +626,7 @@ function renderPlayView() {
       ? `${meta.name} · ${cfg.dotDashRows}×${cfg.dotDashCols}`
       : meta.name;
 
-  if (isSplitQuiz && !cfg.vsAI) {
+  if (isSplitQuiz && !cfg.vsAI && !isOnline) {
     return `
       <div class="match-top-strip">
         <button class="btn btn-secondary btn-sm" id="exit-match-btn" type="button">${icon('back', 15)} Exit</button>
@@ -615,7 +654,7 @@ function renderPlayView() {
     p2Sub = `${sc.p2} Boards`;
   } else if (isSplitQuiz) {
     p1Sub = `Score: ${game.scores[0]} / ${game.targetScore}`;
-    p2Sub = `AI: ${game.scores[1]} / ${game.targetScore}`;
+    p2Sub = isOnline ? `Score: ${game.scores[1]} / ${game.targetScore}` : `AI: ${game.scores[1]} / ${game.targetScore}`;
   }
 
   const timerHtml =
@@ -644,8 +683,8 @@ function renderPlayView() {
 
     <div class="match-hud">
       <div class="player-badge ${isP1Turn ? 'active-p1' : ''}">
-        ${renderMascotHTML(cfg.p1Mascot, { size: 30, skinId: p.skinId })}
-        <div style="min-width:0;"><div class="player-name">${escapeHtml(p.displayName)}</div><div class="player-sub">${escapeHtml(p1Sub)}</div></div>
+        ${renderMascotHTML(cfg.p1Mascot, { size: 30, skinId: isOnline ? 'classic' : p.skinId })}
+        <div style="min-width:0;"><div class="player-name">${escapeHtml(p1Label)}</div><div class="player-sub">${escapeHtml(p1Sub)}</div></div>
       </div>
       ${timerHtml}
       <div class="player-badge right ${isP2Turn ? 'active-p2' : ''}">
@@ -653,6 +692,19 @@ function renderPlayView() {
         <div style="min-width:0;"><div class="player-name">${escapeHtml(p2Label)}</div><div class="player-sub">${escapeHtml(p2Sub)}</div></div>
       </div>
     </div>
+
+    ${
+      isOnline
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+            <span style="font-size:0.76rem;font-weight:900;padding:4px 10px;border-radius:999px;background:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)'};color:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? '#4ade80' : 'var(--text-secondary)'};">
+              ${isSplitQuiz ? '⚡ Live Race · First to ' + game.targetScore : game.currentPlayer === appState.online.myPlayerIdx ? '✨ Your Turn!' : "⏳ Opponent's Turn..."}
+            </span>
+            <div style="display:flex;gap:4px;">
+              ${FRIENDLY_EMOTES.slice(0, 4).map((em) => `<button type="button" class="btn btn-secondary btn-sm" style="padding:4px 8px;font-size:0.78rem;" data-send-emote="${em.id}" title="${escapeHtml(em.label)}">${em.icon}</button>`).join('')}
+            </div>
+          </div>`
+        : ''
+    }
 
     <div class="board-stage ${isP1Turn ? 'turn-p1' : isP2Turn ? 'turn-p2' : ''}">${stageHtml}</div>
   `;
@@ -677,7 +729,7 @@ function renderBeastTacBoard() {
         val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 64, skinId: p.skinId, className: isNew })
         : val === 1 ? renderMascotHTML(cfg.p2Mascot, { size: 64, className: isNew })
         : '';
-      const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1);
+      const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1) || (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
       return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}</button>`;
     })
     .join('');
@@ -692,13 +744,19 @@ function renderBeastTacBoard() {
   return `<div class="beast-board-wrap"><div class="beast-grid">${cells}</div>${winSvg}</div>`;
 }
 
-function handleBeastTacCell(index, bypassLock = false) {
+function handleBeastTacCell(index, bypassLock = false, fromRemote = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
+  if (appState.online.active && !fromRemote && game.currentPlayer !== appState.online.myPlayerIdx) return;
   if (!bypassLock && appState.activeTimer && !appState.activeTimer.acquireMoveLock()) return;
   const res = game.makeMove(index);
   if (!res.valid) { if (appState.activeTimer) appState.activeTimer.releaseMoveLock(); return; }
+  if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
+    const moveId = `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    appState.online.processedMoves.add(moveId);
+    onlineService.submitMove(onlineService.currentRoomCode, { type: 'bt', index, moveId }).catch(() => {});
+  }
   soundManager.playPlace(res.player);
   render();
   if (res.winner !== null) return finalizeMatch();
@@ -726,7 +784,7 @@ function renderUltimateTacBoard() {
       const cellsHtml = cells
         .map((val, cIdx) => {
           const isLast = game.lastMove && game.lastMove.boardIdx === bIdx && game.lastMove.cellIdx === cIdx;
-          const canClick = isTarget && val === null && !(cfg.vsAI && game.currentPlayer === 1);
+          const canClick = isTarget && val === null && !(cfg.vsAI && game.currentPlayer === 1) && (!appState.online.active || game.currentPlayer === appState.online.myPlayerIdx);
           const content = val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 24, skinId: p.skinId }) : val === 1 ? renderMascotHTML(cfg.p2Mascot, { size: 24 }) : '';
           return `<button type="button" class="mini-cell ${isLast ? 'last-move' : ''}" data-ut-b="${bIdx}" data-ut-c="${cIdx}" ${canClick ? '' : 'disabled'}>${content}</button>`;
         })
@@ -742,13 +800,19 @@ function renderUltimateTacBoard() {
   return `<div class="ultimate-board">${miniBoardsHtml}</div>`;
 }
 
-function handleUltimateCell(boardIdx, cellIdx, bypassLock = false) {
+function handleUltimateCell(boardIdx, cellIdx, bypassLock = false, fromRemote = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
+  if (appState.online.active && !fromRemote && game.currentPlayer !== appState.online.myPlayerIdx) return;
   if (!bypassLock && appState.activeTimer && !appState.activeTimer.acquireMoveLock()) return;
   const res = game.makeMove(boardIdx, cellIdx);
   if (!res.valid) { if (appState.activeTimer) appState.activeTimer.releaseMoveLock(); return; }
+  if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
+    const moveId = `ut_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    appState.online.processedMoves.add(moveId);
+    onlineService.submitMove(onlineService.currentRoomCode, { type: 'ut', boardIdx, cellIdx, moveId }).catch(() => {});
+  }
   if (res.miniBoardJustClosed && res.miniBoardWinner !== 'draw') soundManager.playBoxCapture();
   else soundManager.playPlace(res.player);
   render();
@@ -771,7 +835,7 @@ function renderDotDashBoard() {
   const step = cols >= 7 ? 54 : cols >= 5 ? 64 : 78;
   const width = pad * 2 + step * (cols - 1);
   const height = pad * 2 + step * (rows - 1);
-  const canInteract = game.winner === null && !(cfg.vsAI && game.currentPlayer === 1);
+  const canInteract = game.winner === null && !(cfg.vsAI && game.currentPlayer === 1) && (!appState.online.active || game.currentPlayer === appState.online.myPlayerIdx);
   const p1M = getMascot(cfg.p1Mascot);
   const p2M = getMascot(cfg.p2Mascot);
 
@@ -822,13 +886,19 @@ function renderDotDashBoard() {
   return `<div class="dotdash-wrap"><svg class="dotdash-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet">${boxesSvg}${edgesSvg}${dotsSvg}</svg></div>`;
 }
 
-function handleDotDashEdge(type, r, c, bypassLock = false) {
+function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
+  if (appState.online.active && !fromRemote && game.currentPlayer !== appState.online.myPlayerIdx) return;
   if (!bypassLock && appState.activeTimer && !appState.activeTimer.acquireMoveLock()) return;
   const res = game.makeMove(type, r, c);
   if (!res.valid) { if (appState.activeTimer) appState.activeTimer.releaseMoveLock(); return; }
+  if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
+    const moveId = `dd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    appState.online.processedMoves.add(moveId);
+    onlineService.submitMove(onlineService.currentRoomCode, { type: 'dd', edgeType: type, r, c, moveId }).catch(() => {});
+  }
   if (res.captured.length > 0) soundManager.playBoxCapture();
   else soundManager.playPlace(res.player);
   render();
@@ -899,6 +969,13 @@ function advanceMathRoundNow() {
   appState.pendingWinnerFinalize = false;
   if (shouldFinalize) return finalizeMatch();
   if (!game) return;
+  if (appState.online.active && appState.online.quizDeck.length > 0) {
+    appState.online.quizRoundIdx = (appState.online.quizRoundIdx + 1) % appState.online.quizDeck.length;
+    game.currentQuestion = appState.online.quizDeck[appState.online.quizRoundIdx];
+    game.round = appState.online.quizRoundIdx + 1;
+    render();
+    return;
+  }
   game.nextQuestion();
   if (appState.matchConfig.vsAI) startSoloQuizRoundTimer();
   render();
@@ -913,9 +990,10 @@ function renderMathBlitzArena() {
 
   const questionCard = `<div class="question-box"><div class="q-category">${escapeHtml(q.category)} · Round ${game.round}</div><div class="q-prompt">${escapeHtml(q.prompt)} = ?</div></div>`;
 
-  if (cfg.vsAI) {
-    const body = revealHtml || `${questionCard}${renderMathControlsForPlayer(0)}`;
-    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(0) && !revealHtml ? 'locked-out' : ''}">${body}</div></div>`;
+  if (cfg.vsAI || appState.online.active) {
+    const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
+    const body = revealHtml || `${questionCard}${renderMathControlsForPlayer(myIdx)}`;
+    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !revealHtml ? 'locked-out' : ''}">${body}</div></div>`;
   }
   const p2Body = revealHtml || `${questionCard}${renderMathControlsForPlayer(1)}`;
   const p1Body = revealHtml || `${questionCard}${renderMathControlsForPlayer(0)}`;
@@ -941,6 +1019,22 @@ function renderMathBlitzArena() {
 function processMathResult(res) {
   if (!res || !res.accepted) return;
   if (res.pending) { soundManager.playClick(); render(); return; }
+  if (appState.online.active) {
+    if (res.correct) {
+      const game = appState.activeGame;
+      // Undo local score increment so applyOnlineQuizWin handles both phones uniformly
+      game.scores[res.playerIndex] = Math.max(0, game.scores[res.playerIndex] - 1);
+      game.winner = null;
+      const roundIdx = appState.online.quizRoundIdx;
+      onlineService.submitMove(onlineService.currentRoomCode, { type: 'quiz_win', roundIdx, playerIndex: appState.online.myPlayerIdx }).catch(() => {});
+      applyOnlineQuizWin(roundIdx, appState.online.myPlayerIdx);
+    } else {
+      soundManager.playLose();
+      render();
+      appState.lockRefreshIds.push(setTimeout(() => render(), MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
+    }
+    return;
+  }
   if (res.correct) {
     soundManager.playBoxCapture();
     if (appState.activeTimer) appState.activeTimer.pause();
@@ -1006,9 +1100,10 @@ function renderLexiDuelArena() {
     </div>
   `;
 
-  if (cfg.vsAI) {
-    const body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(0)}`;
-    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(0) && !meaningHtml ? 'locked-out' : ''}">${body}</div></div>`;
+  if (cfg.vsAI || appState.online.active) {
+    const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
+    const body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(myIdx)}`;
+    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !meaningHtml ? 'locked-out' : ''}">${body}</div></div>`;
   }
   const p2Body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(1)}`;
   const p1Body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(0)}`;
@@ -1037,6 +1132,21 @@ function handleLexiChoice(playerIdx, chosenOpt) {
   const res = game.submitAnswer(playerIdx, chosenOpt, Date.now());
   if (!res.accepted) return;
 
+  if (appState.online.active) {
+    if (res.correct) {
+      game.scores[playerIdx] = Math.max(0, game.scores[playerIdx] - 1);
+      game.winner = null;
+      const roundIdx = appState.online.quizRoundIdx;
+      onlineService.submitMove(onlineService.currentRoomCode, { type: 'quiz_win', roundIdx, playerIndex: appState.online.myPlayerIdx }).catch(() => {});
+      applyOnlineQuizWin(roundIdx, appState.online.myPlayerIdx);
+    } else {
+      soundManager.playLose();
+      render();
+      appState.lockRefreshIds.push(setTimeout(() => render(), LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
+    }
+    return;
+  }
+
   if (res.correct) {
     soundManager.playBoxCapture();
     if (appState.activeTimer) appState.activeTimer.pause();
@@ -1064,7 +1174,9 @@ async function finalizeMatch(extra = {}) {
   const durationSec = Math.max(1, Math.round((Date.now() - appState.matchStartTime) / 1000));
   cleanupActiveMatch();
 
-  const outcome = game.winner === 0 ? 'win' : game.winner === 1 ? 'loss' : 'draw';
+  const isOnline = appState.online.active;
+  const myIdx = isOnline ? appState.online.myPlayerIdx : 0;
+  const outcome = game.winner === myIdx ? 'win' : game.winner === 'draw' ? 'draw' : 'loss';
   const matchId = `qa_${mode}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   let scoreSummary = '';
   if (mode === GAME_MODES.DOT_DASH) scoreSummary = `${game.scores[0]}–${game.scores[1]} (${cfg.dotDashRows}×${cfg.dotDashCols})`;
@@ -1087,7 +1199,7 @@ async function finalizeMatch(extra = {}) {
   else if (outcome === 'loss') soundManager.playLose();
   else soundManager.playDraw();
 
-  const heading = outcome === 'win' ? 'VICTORY' : outcome === 'loss' ? (cfg.vsAI ? 'DEFEAT' : 'PLAYER 2 WINS') : 'MATCH DRAWN';
+  const heading = outcome === 'win' ? 'VICTORY' : outcome === 'loss' ? (cfg.vsAI || isOnline ? 'DEFEAT' : 'PLAYER 2 WINS') : 'MATCH DRAWN';
 
   showModal(`
     <div style="margin-bottom:10px;">${renderMascotHTML(outcome === 'loss' ? cfg.p2Mascot : cfg.p1Mascot, { size: 78, skinId: outcome === 'win' ? profileManager.profile.skinId : 'classic' })}</div>
@@ -1100,8 +1212,25 @@ async function finalizeMatch(extra = {}) {
     </div>
   `);
   $('modal-share-btn')?.addEventListener('click', () => { copyTextSafe(`QUADRA ARENA · ${meta.name}: ${heading} (${scoreSummary})`); showToast('Result Copied', 'Ready to share.'); });
-  $('modal-home-btn')?.addEventListener('click', () => { closeModal(); navigate('home'); });
-  $('modal-rematch-btn')?.addEventListener('click', () => { closeModal(); startMatch(mode); });
+  $('modal-home-btn')?.addEventListener('click', () => {
+    closeModal();
+    if (isOnline) exitOnlineRoom();
+    navigate('home');
+  });
+  $('modal-rematch-btn')?.addEventListener('click', () => {
+    closeModal();
+    if (isOnline) {
+      if (appState.online.role === 'host') {
+        hostStartOnlineMatch();
+      } else {
+        if (onlineService.currentRoomCode) onlineService.sendEmote(onlineService.currentRoomCode, 'rematch').catch(() => {});
+        showToast('Rematch Requested!', 'Waiting for Host to start the next round.');
+        navigate('online');
+      }
+    } else {
+      startMatch(mode);
+    }
+  });
 }
 
 function copyTextSafe(text) {
@@ -1116,9 +1245,284 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
+/* ============================================================================
+ * REAL-TIME ONLINE MULTIPLAYER ENGINE & LIVE LOBBY
+ * ============================================================================ */
+
+function resetOnlineMatchTracking() {
+  appState.online.processedMoves = new Set();
+  appState.online.quizDeck = [];
+  appState.online.quizRoundIdx = 0;
+  appState.online.quizRoundSolved = new Set();
+}
+
+function exitOnlineRoom() {
+  onlineService.leaveRoom();
+  appState.online.active = false;
+  appState.online.room = null;
+  appState.online.role = null;
+  appState.online.matchSeq = 0;
+  appState.online.processedEmotes = new Set();
+  appState.online.emotesInitialized = false;
+  resetOnlineMatchTracking();
+}
+
+function generateSyncedQuizDeck(mode, difficulty, count = 30) {
+  const g = mode === GAME_MODES.MATH_BLITZ
+    ? new MathBlitzGame({ category: ['all'], difficulty, vsAI: false })
+    : new LexiDuelGame({ category: ['all'], difficulty, vsAI: false });
+  const deck = [];
+  for (let i = 0; i < count; i++) {
+    deck.push(JSON.parse(JSON.stringify(g.currentQuestion)));
+    g.nextQuestion();
+  }
+  return deck;
+}
+
+function applyOnlineQuizWin(roundIdx, winnerIdx) {
+  const game = appState.activeGame;
+  if (!game || game.winner !== null) return;
+  if (appState.online.quizRoundSolved.has(roundIdx)) return;
+  appState.online.quizRoundSolved.add(roundIdx);
+
+  game.scores[winnerIdx] = (game.scores[winnerIdx] || 0) + 1;
+  if (game.scores[winnerIdx] >= game.targetScore) {
+    game.winner = winnerIdx;
+  }
+
+  const isMe = winnerIdx === appState.online.myPlayerIdx;
+  if (isMe) soundManager.playBoxCapture();
+  else soundManager.playLose();
+
+  const q = appState.online.quizDeck[roundIdx] || game.currentQuestion;
+  const room = appState.online.room;
+  const winnerName = winnerIdx === 0
+    ? (room?.players?.host?.displayName || 'Host')
+    : (room?.players?.guest?.displayName || 'Guest');
+
+  if (appState.selectedGame === GAME_MODES.MATH_BLITZ) {
+    appState.mathReveal = {
+      prompt: q.prompt,
+      answer: q.answer,
+      category: `${winnerName} +1`,
+      winner: winnerIdx,
+    };
+    appState.pendingWinnerFinalize = game.winner !== null;
+    render();
+    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 1300);
+  } else if (appState.selectedGame === GAME_MODES.LEXI_DUEL) {
+    appState.meaningBanner = q.entry || null;
+    appState.pendingWinnerFinalize = game.winner !== null;
+    render();
+    appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), 2600);
+  }
+}
+
+function startOnlineMatchLocal(room) {
+  closeModal();
+  appState.online.active = true;
+  appState.online.room = room;
+  appState.online.role = onlineService.currentRole;
+  appState.online.myPlayerIdx = onlineService.currentRole === 'host' ? 0 : 1;
+  appState.online.matchSeq = room.matchSeq || 1;
+  resetOnlineMatchTracking();
+  if (Array.isArray(room.questions)) {
+    appState.online.quizDeck = room.questions;
+  }
+
+  const rc = room.config || {};
+  appState.matchConfig.vsAI = false;
+  appState.matchConfig.perMoveSec = 0;
+  appState.matchConfig.tttVariant = rc.tttVariant || 'classic';
+  appState.matchConfig.dotDashRows = rc.dotDashRows || 5;
+  appState.matchConfig.dotDashCols = rc.dotDashCols || 4;
+  appState.matchConfig.difficulty = rc.difficulty || 'medium';
+  appState.matchConfig.p1Mascot = room.players?.host?.mascotId || 'sakura_chan';
+  appState.matchConfig.p2Mascot = room.players?.guest?.mascotId || 'shiba_kun';
+  if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
+    appState.matchConfig.p2Mascot = getMascot(appState.matchConfig.p1Mascot).rival;
+  }
+
+  startMatch(room.gameMode, true);
+
+  if ((room.gameMode === GAME_MODES.MATH_BLITZ || room.gameMode === GAME_MODES.LEXI_DUEL) && appState.online.quizDeck.length > 0 && appState.activeGame) {
+    appState.activeGame.currentQuestion = appState.online.quizDeck[0];
+    appState.activeGame.round = 1;
+    render();
+  }
+}
+
+async function hostStartOnlineMatch() {
+  const room = appState.online.room;
+  const code = onlineService.currentRoomCode;
+  if (!room || !code) return;
+  const mode = room.gameMode;
+  const cfg = room.config || {};
+  const nextSeq = (room.matchSeq || 0) + 1;
+  let questions = null;
+  if (mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL) {
+    questions = generateSyncedQuizDeck(mode, cfg.difficulty || 'medium', 30);
+  }
+  const res = await onlineService.startOnlineMatch(code, { gameMode: mode, config: cfg, questions, matchSeq: nextSeq });
+  if (!res.ok) {
+    showToast('Could Not Start Match', 'Check your connection and try again.');
+  }
+}
+
+function handleOnlineRoomSnapshot(room) {
+  if (!room) return;
+  const prevGuest = appState.online.room?.players?.guest;
+  appState.online.room = room;
+
+  if (!prevGuest && room.players?.guest && onlineService.currentRole === 'host') {
+    soundManager.playBoxCapture();
+    showToast('Opponent Joined!', `${room.players.guest.displayName || 'Friend'} is ready in the lobby.`);
+  }
+
+  // Handle live emotes
+  if (room.emotes) {
+    const emoteEntries = Object.entries(room.emotes);
+    if (!appState.online.emotesInitialized) {
+      emoteEntries.forEach(([k]) => appState.online.processedEmotes.add(k));
+      appState.online.emotesInitialized = true;
+    } else {
+      emoteEntries.forEach(([k, ev]) => {
+        if (appState.online.processedEmotes.has(k)) return;
+        appState.online.processedEmotes.add(k);
+        if (ev && ev.uid !== onlineService.user?.uid) {
+          const em = FRIENDLY_EMOTES.find((x) => x.id === ev.emoteId);
+          const sender = ev.role === 'host'
+            ? (room.players?.host?.displayName || 'Host')
+            : (room.players?.guest?.displayName || 'Guest');
+          if (em) {
+            soundManager.playClick();
+            showToast(`${em.icon} ${sender}`, em.label, 2400);
+          }
+        }
+      });
+    }
+  } else {
+    appState.online.emotesInitialized = true;
+  }
+
+  // Launch match when host starts or triggers rematch
+  if (room.status === 'playing' && (room.matchSeq || 1) > appState.online.matchSeq) {
+    startOnlineMatchLocal(room);
+  }
+
+  // Apply incoming remote moves chronologically
+  if (appState.online.active && room.status === 'playing' && (room.matchSeq || 1) === appState.online.matchSeq && room.moves) {
+    const sortedMoves = Object.entries(room.moves).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [mKey, mv] of sortedMoves) {
+      if (appState.online.processedMoves.has(mKey)) continue;
+      appState.online.processedMoves.add(mKey);
+      const p = mv?.payload;
+      if (!p) continue;
+      if (p.moveId && appState.online.processedMoves.has(p.moveId)) continue;
+      if (p.moveId) appState.online.processedMoves.add(p.moveId);
+
+      if (p.type === 'bt') handleBeastTacCell(p.index, true, true);
+      else if (p.type === 'ut') handleUltimateCell(p.boardIdx, p.cellIdx, true, true);
+      else if (p.type === 'dd') handleDotDashEdge(p.edgeType, p.r, p.c, true, true);
+      else if (p.type === 'quiz_win') applyOnlineQuizWin(p.roundIdx, p.playerIndex);
+    }
+  }
+
+  if (appState.view === 'online') render();
+}
+
+function subscribeToActiveRoom(code) {
+  appState.online.emotesInitialized = false;
+  appState.online.processedEmotes = new Set();
+  onlineService.subscribeRoom(code, handleOnlineRoomSnapshot);
+}
+
+function renderOnlineLobbyCard() {
+  const code = onlineService.currentRoomCode;
+  const room = appState.online.room || {};
+  const role = onlineService.currentRole;
+  const host = room.players?.host;
+  const guest = room.players?.guest;
+  const meta = GAME_META[room.gameMode] || GAME_META[GAME_MODES.TIC_TAC_TOE];
+  const rc = room.config || {};
+  const subLabel =
+    room.gameMode === GAME_MODES.TIC_TAC_TOE
+      ? (TTT_VARIANTS.find((v) => v.id === rc.tttVariant)?.label || 'Classic')
+      : room.gameMode === GAME_MODES.DOT_DASH
+        ? `${rc.dotDashRows || 5}×${rc.dotDashCols || 4} Grid`
+        : `${String(rc.difficulty || 'medium').toUpperCase()} Race`;
+
+  return `
+    <div class="glass-card" style="padding:16px;border-color:var(--accent-primary);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+        <div>
+          <div style="font-size:0.72rem;font-weight:800;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.08em;">Live Room · ${escapeHtml(meta.name)} (${escapeHtml(subLabel)})</div>
+          <div style="font-size:1.55rem;font-weight:900;letter-spacing:0.18em;color:var(--accent-gold);margin-top:2px;">${escapeHtml(code)}</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy Code</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="leave-room-btn" style="color:#f87171;">Leave</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;">
+        <div class="glass-card" style="padding:12px;text-align:center;border-color:var(--p1-color);">
+          <div style="display:flex;justify-content:center;margin-bottom:6px;">${renderMascotHTML(host?.mascotId || 'sakura_chan', { size: 44 })}</div>
+          <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(host?.displayName || 'Host')}</div>
+          <div style="font-size:0.7rem;font-weight:800;color:#4ade80;margin-top:2px;">HOST · READY</div>
+        </div>
+        <div class="glass-card" style="padding:12px;text-align:center;border-color:${guest ? 'var(--p2-color)' : 'rgba(148,163,184,0.22)'};">
+          ${
+            guest
+              ? `<div style="display:flex;justify-content:center;margin-bottom:6px;">${renderMascotHTML(guest.mascotId || 'shiba_kun', { size: 44 })}</div>
+                 <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(guest.displayName || 'Guest')}</div>
+                 <div style="font-size:0.7rem;font-weight:800;color:#4ade80;margin-top:2px;">JOINED · READY</div>`
+              : `<div style="height:44px;display:flex;align-items:center;justify-content:center;font-size:1.5rem;opacity:0.5;margin-bottom:6px;">⏳</div>
+                 <div style="font-weight:800;font-size:0.82rem;color:var(--text-secondary);">Waiting for Friend</div>
+                 <div style="font-size:0.68rem;color:var(--text-secondary);margin-top:2px;">Share code ${escapeHtml(code)}</div>`
+          }
+        </div>
+      </div>
+
+      ${
+        role === 'host'
+          ? `<button type="button" class="btn btn-primary" id="start-online-match-btn" style="width:100%;margin-bottom:10px;" ${guest ? '' : 'disabled'}>
+              ${guest ? '⚔️ Start Live Match' : 'Waiting for Friend to Join...'}
+            </button>`
+          : `<div style="text-align:center;padding:10px;border-radius:12px;background:rgba(139,92,246,0.12);font-size:0.82rem;font-weight:800;color:var(--accent-secondary);margin-bottom:10px;">
+              Connected! Waiting for Host to start the match...
+            </div>`
+      }
+
+      <div style="display:flex;justify-content:center;gap:6px;flex-wrap:wrap;">
+        ${FRIENDLY_EMOTES.map((em) => `<button type="button" class="btn btn-secondary btn-sm" data-send-emote="${em.id}">${em.icon} ${escapeHtml(em.label)}</button>`).join('')}
+      </div>
+    </div>
+  `;
+}
+
 function renderOnlineView() {
-  const configured = onlineService.isConfigured();
   const p = profileManager.profile;
+  const inRoom = Boolean(onlineService.currentRoomCode && appState.online.room);
+  const cg = appState.online.createGame;
+
+  let subConfigHtml = '';
+  if (cg === GAME_MODES.TIC_TAC_TOE) {
+    subConfigHtml = `<select id="online-ttt-variant" class="field-input" style="margin-bottom:10px;">
+      ${TTT_VARIANTS.map((v) => `<option value="${v.id}" ${appState.online.createTttVariant === v.id ? 'selected' : ''}>${escapeHtml(v.label)}</option>`).join('')}
+    </select>`;
+  } else if (cg === GAME_MODES.DOT_DASH) {
+    subConfigHtml = `<select id="online-dd-grid" class="field-input" style="margin-bottom:10px;">
+      <option value="4x4" ${appState.online.createDotDash === '4x4' ? 'selected' : ''}>4×4 Quick Grid</option>
+      <option value="5x4" ${appState.online.createDotDash === '5x4' ? 'selected' : ''}>5×4 Classic Grid</option>
+      <option value="6x4" ${appState.online.createDotDash === '6x4' ? 'selected' : ''}>6×4 Arena Grid</option>
+    </select>`;
+  } else {
+    subConfigHtml = `<select id="online-quiz-diff" class="field-input" style="margin-bottom:10px;">
+      ${AI_DIFFICULTIES.map((d) => `<option value="${d.id}" ${appState.online.createDifficulty === d.id ? 'selected' : ''}>${escapeHtml(d.label)}</option>`).join('')}
+    </select>`;
+  }
+
   return `
     <section class="glass-card">
       <div class="section-head" style="margin-bottom:14px;">
@@ -1134,27 +1538,25 @@ function renderOnlineView() {
               <div style="font-weight:900;color:var(--accent-gold);margin-bottom:3px;">Online Rooms Currently Busy</div>
               <p style="margin:0;font-size:0.8rem;color:var(--text-secondary);">High player traffic right now — please try again in a moment, or enjoy Offline &amp; Local 2P modes!</p>
             </div>`
-          : onlineService.currentRoomCode
-            ? `<div class="update-banner" style="margin-bottom:14px;">
-                <span>Active Room: <strong style="letter-spacing:0.14em;color:var(--accent-gold);">${escapeHtml(onlineService.currentRoomCode)}</strong></span>
-                <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy Code</button>
-              </div>`
-            : ''
+          : ''
       }
       ${
         appState.onlineTab === 'rooms'
-          ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;">
-              <div class="glass-card" style="padding:16px;">
-                <h3 style="margin:0 0 8px;font-size:1rem;">Create Private Room</h3>
-                <select id="online-game-select" class="field-input" style="margin-bottom:10px;">${Object.values(GAME_META).map((g) => `<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('')}</select>
-                <button type="button" class="btn btn-primary" id="create-room-btn" style="width:100%;">Create Room</button>
-              </div>
-              <div class="glass-card" style="padding:16px;">
-                <h3 style="margin:0 0 8px;font-size:1rem;">Join by Code</h3>
-                <input id="join-room-input" class="field-input" maxlength="6" placeholder="Q7K9M2" style="text-transform:uppercase;letter-spacing:0.15em;font-weight:900;margin-bottom:10px;" />
-                <button type="button" class="btn btn-secondary" id="join-room-btn" style="width:100%;">Join Room</button>
-              </div>
-            </div>`
+          ? inRoom
+            ? renderOnlineLobbyCard()
+            : `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;">
+                <div class="glass-card" style="padding:16px;">
+                  <h3 style="margin:0 0 8px;font-size:1rem;">Create Private Room</h3>
+                  <select id="online-game-select" class="field-input" style="margin-bottom:10px;">${Object.values(GAME_META).map((g) => `<option value="${g.id}" ${cg === g.id ? 'selected' : ''}>${escapeHtml(g.name)}</option>`).join('')}</select>
+                  ${subConfigHtml}
+                  <button type="button" class="btn btn-primary" id="create-room-btn" style="width:100%;">Create Room</button>
+                </div>
+                <div class="glass-card" style="padding:16px;">
+                  <h3 style="margin:0 0 8px;font-size:1rem;">Join by Code</h3>
+                  <input id="join-room-input" class="field-input" maxlength="6" placeholder="Q7K9M2" style="text-transform:uppercase;letter-spacing:0.15em;font-weight:900;margin-bottom:10px;" />
+                  <button type="button" class="btn btn-secondary" id="join-room-btn" style="width:100%;">Join Room</button>
+                </div>
+              </div>`
           : `<div class="history-row">
               <div style="display:flex;align-items:center;gap:10px;">${renderMascotHTML(p.mascotId, { size: 36, skinId: p.skinId })}<div><div style="font-weight:900;">${escapeHtml(p.displayName)}</div><div style="font-size:0.72rem;color:var(--text-secondary);">${escapeHtml(p.playerId)}</div></div></div>
               <div style="text-align:right;"><div style="font-weight:900;color:var(--accent-gold);">${p.stats.wins} Wins</div><div style="font-size:0.72rem;color:var(--text-secondary);">Best Streak: ${p.stats.bestStreak}</div></div>
@@ -1599,7 +2001,14 @@ function bindViewEvents() {
   main.querySelectorAll('[data-p2-mascot]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.matchConfig.p2Mascot = b.dataset.p2Mascot; render(); }));
   $('start-match-btn')?.addEventListener('click', () => { soundManager.playClick(); startMatch(appState.selectedGame); });
 
-  $('exit-match-btn')?.addEventListener('click', () => navigate('home'));
+  $('exit-match-btn')?.addEventListener('click', () => {
+    if (appState.online.active) {
+      appState.online.active = false;
+      navigate('online');
+    } else {
+      navigate('home');
+    }
+  });
   $('match-audio-btn')?.addEventListener('click', async () => {
     await profileManager.updateSettings({ masterMuted: !profileManager.settings.masterMuted });
     soundManager.configure(profileManager.settings);
@@ -1626,11 +2035,53 @@ function bindViewEvents() {
       showToast('Room Code Copied', `Share ${onlineService.currentRoomCode} with your friend!`);
     }
   });
+  $('online-game-select')?.addEventListener('change', (e) => {
+    appState.online.createGame = e.target.value;
+    render();
+  });
+  $('online-ttt-variant')?.addEventListener('change', (e) => { appState.online.createTttVariant = e.target.value; });
+  $('online-dd-grid')?.addEventListener('change', (e) => { appState.online.createDotDash = e.target.value; });
+  $('online-quiz-diff')?.addEventListener('change', (e) => { appState.online.createDifficulty = e.target.value; });
+
+  $('leave-room-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    exitOnlineRoom();
+    showToast('Left Room', 'Back to Online Arena.');
+    render();
+  });
+  $('start-online-match-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    hostStartOnlineMatch();
+  });
+  main.querySelectorAll('[data-send-emote]').forEach((b) =>
+    b.addEventListener('click', () => {
+      soundManager.playClick();
+      if (onlineService.currentRoomCode) {
+        onlineService.sendEmote(onlineService.currentRoomCode, b.dataset.sendEmote).catch(() => {});
+        const em = FRIENDLY_EMOTES.find((x) => x.id === b.dataset.sendEmote);
+        if (em) showToast(`Sent ${em.icon}`, em.label, 1400);
+      }
+    })
+  );
+
   $('create-room-btn')?.addEventListener('click', async () => {
     soundManager.playClick();
     appState.onlineBusy = false;
-    const res = await onlineService.createRoom({ gameMode: $('online-game-select')?.value || GAME_MODES.MATH_BLITZ, hostProfile: profileManager.profile });
+    const gameMode = $('online-game-select')?.value || appState.online.createGame || GAME_MODES.TIC_TAC_TOE;
+    const [ddR, ddC] = String(appState.online.createDotDash || '5x4').split('x').map(Number);
+    const config = {
+      tttVariant: appState.online.createTttVariant || 'classic',
+      dotDashRows: ddR || 5,
+      dotDashCols: ddC || 4,
+      difficulty: appState.online.createDifficulty || 'medium',
+    };
+    const res = await onlineService.createRoom({ gameMode, hostProfile: profileManager.profile, config });
     if (res.ok) {
+      appState.online.room = res.room;
+      appState.online.role = 'host';
+      appState.online.myPlayerIdx = 0;
+      appState.online.matchSeq = 0;
+      subscribeToActiveRoom(res.code);
       copyTextSafe(res.code);
       showToast('Room Created!', `Code ${res.code} copied — share with your friend.`);
     } else if (res.busy || res.error === 'ROOMS_BUSY') {
@@ -1648,6 +2099,11 @@ function bindViewEvents() {
     appState.onlineBusy = false;
     const res = await onlineService.joinRoom({ code: $('join-room-input')?.value || '', guestProfile: profileManager.profile });
     if (res.ok) {
+      appState.online.room = res.room;
+      appState.online.role = res.role;
+      appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
+      appState.online.matchSeq = 0;
+      subscribeToActiveRoom(res.code);
       showToast('Joined Room!', `Connected to ${res.code}`);
     } else if (res.busy || res.error === 'ROOMS_BUSY') {
       appState.onlineBusy = true;
