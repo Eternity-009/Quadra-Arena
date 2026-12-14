@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight_royale">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070b1a" />
+  <title>QUADRA ARENA — 4-in-1 Offline Strategy, Math &amp; English+Hindi Vocab Game</title>
+  <meta name="description" content="Play 4 offline-first games in one sleek PWA: Tic-Tac-Toe (Classic, Infinity No-Draw, Ultimate 9x9), Custom Grid Dot Dash, Split-Screen Math Blitz, and Lexi Duel with English+Hindi Dictionary &amp; 10 languages." />
+  <meta name="author" content="Eternity-009" />
+  <meta name="copyright" content="Copyright © 2026 Eternity-009. All rights reserved." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://eternity-009.github.io/Quadra-Arena/" />
+
+  <!-- Open Graph / Social Preview -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="QUADRA ARENA — 4-in-1 Offline Strategy, Math &amp; Vocab Arena" />
+  <meta property="og:description" content="Tic-Tac-Toe Evolutions, Dot Dash, Split-Screen Math Blitz &amp; Lexi Duel (English+Hindi Dictionary) in 10 languages. 100% offline-ready." />
+  <meta property="og:url" content="https://eternity-009.github.io/Quadra-Arena/" />
+  <meta property="og:image" content="https://eternity-009.github.io/Quadra-Arena/assets/icons/icon-512.png" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="QUADRA ARENA — 4-in-1 Offline Mini-Game Platform" />
+  <meta name="twitter:description" content="Play Tic-Tac-Toe Evolutions, Dot Dash, Math Blitz &amp; Lexi Duel offline in 10 languages." />
+  <meta name="twitter:image" content="https://eternity-009.github.io/Quadra-Arena/assets/icons/icon-512.png" />
+
+  <!-- Google Structured Data (SEO) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "Quadra Arena",
+    "url": "https://eternity-009.github.io/Quadra-Arena/",
+    "applicationCategory": "GameApplication",
+    "operatingSystem": "Android, iOS, Web",
+    "inLanguage": ["en", "hi", "es", "fr", "ja", "ar", "bn", "ta", "te", "mr"],
+    "description": "Offline-first 4-in-1 competitive mini-game platform featuring Tic-Tac-Toe (Classic, Infinity, Ultimate 9x9), Dot Dash, Math Blitz, and Lexi Duel with English+Hindi Dictionary.",
+    "author": {
+      "@type": "Person",
+      "name": "Eternity-009"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "INR"
+    }
+  }
+  </script>
+
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./assets/icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="arena-backdrop" aria-hidden="true"></div>
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <div class="app-shell">
+    <header class="top-bar">
+      <button id="top-profile-btn" class="profile-corner-btn" type="button" aria-label="Open Player Profile and Hero Locker" title="Profile & Heroes">
+        <span class="profile-corner-avatar" id="hud-avatar"></span>
+        <span class="profile-corner-text">
+          <span class="profile-corner-name" id="hud-player-name">Arena Challenger</span>
+          <span class="profile-corner-meta" id="hud-player-meta">LV.1 · HEROES</span>
+        </span>
+      </button>
+
+      <div class="top-actions">
+        <button id="top-lang-btn" class="lang-pill-btn" type="button" aria-label="Switch Language" title="Tap to switch language">
+          <svg class="qa-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>
+          <span id="top-lang-code">EN</span>
+        </button>
+        <button id="top-streak-chip" class="pill-chip" type="button" title="Winning Streak & Trophies">
+          <svg class="qa-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-gold)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c.5 3.5 4.5 5 4.5 9.5a4.5 4.5 0 1 1-9 0c0-2 1-3.5 2-4.5 0 1.5 1 2.5 2 2.5-.5-2.5-.5-5 .5-7.5Z"/></svg>
+          <span id="top-streak-val">0</span>
+        </button>
+        <button id="top-settings-btn" class="icon-btn" type="button" aria-label="Settings and Themes" title="Settings & Themes"></button>
+      </div>
+    </header>
+
+    <div id="sw-update-slot"></div>
+    <main id="main-content" class="main-content"></main>
+  </div>
+
+  <nav class="bottom-nav" aria-label="Primary Navigation">
+    <div class="bottom-nav-inner" id="bottom-nav-inner"></div>
+  </nav>
+
+  <div id="modal-root"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

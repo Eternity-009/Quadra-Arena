@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://eternity-009.github.io/Quadra-Arena/sitemap.xml
