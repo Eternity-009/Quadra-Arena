@@ -9,7 +9,7 @@ const CONFIG_STORAGE_KEY = 'qa_firebase_config';
 const CONNECT_TIMEOUT_MS = 8000;
 
 export const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyBK0ATP-VB1lz0CCFVx60dRlrr_dxWCBbg',
+  apiKey: 'AIzaSyBK0ATP-VB1lz0CCFVx6OdRlrr_dxWCBbg',
   authDomain: 'quadra-arena.firebaseapp.com',
   databaseURL: 'https://quadra-arena-default-rtdb.asia-southeast1.firebasedatabase.app',
   projectId: 'quadra-arena',
