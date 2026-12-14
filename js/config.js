@@ -2,7 +2,7 @@
  * QUADRA ARENA v2.7 — Central Configuration
  */
 
-export const APP_VERSION = '2.8.0';
+export const APP_VERSION = '2.8.1';
 
 export const GAME_MODES = {
   TIC_TAC_TOE: 'tic_tac_toe',

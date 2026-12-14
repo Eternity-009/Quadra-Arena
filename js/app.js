@@ -63,6 +63,7 @@ const appState = {
   pendingWinnerFinalize: false,
   matchStartTime: 0,
   onlineTab: 'rooms',
+  onlineBusy: false,
   leaderboardFilter: 'global',
 };
 
@@ -1128,13 +1129,17 @@ function renderOnlineView() {
         </div>
       </div>
       ${
-        !configured
-          ? `<div class="glass-card" style="background:rgba(245,158,11,0.1);border-color:var(--accent-gold);margin-bottom:14px;">
-              <div style="font-weight:900;color:var(--accent-gold);margin-bottom:4px;">Firebase Configuration Required</div>
-              <p style="margin:0 0 12px;font-size:0.82rem;color:var(--text-secondary);">Connect your Firebase Web App credentials for real-time private rooms & verified leaderboards.</p>
-              <button type="button" class="btn btn-secondary btn-sm" id="open-firebase-config-btn">Configure Firebase</button>
+        appState.onlineBusy
+          ? `<div class="glass-card" style="background:rgba(245,158,11,0.12);border-color:var(--accent-gold);margin-bottom:14px;padding:12px 14px;">
+              <div style="font-weight:900;color:var(--accent-gold);margin-bottom:3px;">Online Rooms Currently Busy</div>
+              <p style="margin:0;font-size:0.8rem;color:var(--text-secondary);">High player traffic right now — please try again in a moment, or enjoy Offline &amp; Local 2P modes!</p>
             </div>`
-          : `<div class="update-banner" style="margin-bottom:14px;"><span>Firebase Connected (${escapeHtml(onlineService.config.projectId)})</span><button type="button" class="btn btn-secondary btn-sm" id="open-firebase-config-btn">Edit</button></div>`
+          : onlineService.currentRoomCode
+            ? `<div class="update-banner" style="margin-bottom:14px;">
+                <span>Active Room: <strong style="letter-spacing:0.14em;color:var(--accent-gold);">${escapeHtml(onlineService.currentRoomCode)}</strong></span>
+                <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy Code</button>
+              </div>`
+            : ''
       }
       ${
         appState.onlineTab === 'rooms'
@@ -1615,13 +1620,50 @@ function bindViewEvents() {
 
   main.querySelectorAll('[data-online-tab]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.onlineTab = b.dataset.onlineTab; render(); }));
   $('open-firebase-config-btn')?.addEventListener('click', openFirebaseConfigModal);
+  $('copy-room-code-btn')?.addEventListener('click', () => {
+    if (onlineService.currentRoomCode) {
+      copyTextSafe(onlineService.currentRoomCode);
+      showToast('Room Code Copied', `Share ${onlineService.currentRoomCode} with your friend!`);
+    }
+  });
   $('create-room-btn')?.addEventListener('click', async () => {
+    soundManager.playClick();
+    appState.onlineBusy = false;
     const res = await onlineService.createRoom({ gameMode: $('online-game-select')?.value || GAME_MODES.MATH_BLITZ, hostProfile: profileManager.profile });
-    showToast(res.ok ? 'Room Created' : 'Configuration Required', res.ok ? `Code: ${res.code}` : 'Configure Firebase credentials first.');
+    if (res.ok) {
+      copyTextSafe(res.code);
+      showToast('Room Created!', `Code ${res.code} copied — share with your friend.`);
+    } else if (res.busy || res.error === 'ROOMS_BUSY') {
+      appState.onlineBusy = true;
+      showToast('Rooms Busy', 'High traffic right now — try again shortly or play Offline / Local 2P!');
+    } else if (res.error === 'OFFLINE') {
+      showToast('You Are Offline', 'Connect to the internet for Online Rooms, or play Offline / Local 2P.');
+    } else {
+      showToast('Could Not Create Room', 'Please try again in a moment.');
+    }
+    render();
   });
   $('join-room-btn')?.addEventListener('click', async () => {
+    soundManager.playClick();
+    appState.onlineBusy = false;
     const res = await onlineService.joinRoom({ code: $('join-room-input')?.value || '', guestProfile: profileManager.profile });
-    showToast(res.ok ? 'Joined' : 'Unable to Join', res.ok ? res.code : String(res.error));
+    if (res.ok) {
+      showToast('Joined Room!', `Connected to ${res.code}`);
+    } else if (res.busy || res.error === 'ROOMS_BUSY') {
+      appState.onlineBusy = true;
+      showToast('Rooms Busy', 'High traffic right now — try again shortly or play Offline / Local 2P!');
+    } else if (res.error === 'INVALID_ROOM_CODE') {
+      showToast('Invalid Code', 'Enter a valid 6-character room code.');
+    } else if (res.error === 'ROOM_NOT_FOUND' || res.error === 'ROOM_EXPIRED') {
+      showToast('Room Not Found', 'Check the code or ask your friend to create a fresh room.');
+    } else if (res.error === 'ROOM_FULL') {
+      showToast('Room Full', 'This room already has 2 players.');
+    } else if (res.error === 'OFFLINE') {
+      showToast('You Are Offline', 'Connect to the internet to join an Online Room.');
+    } else {
+      showToast('Unable to Join', 'Please try again in a moment.');
+    }
+    render();
   });
 
   $('save-profile-name-btn')?.addEventListener('click', async () => {
