@@ -1,5 +1,15 @@
 # Quadra Arena — 4-in-1 Offline Strategy, Math & Vocab PWA
+<p align="center">
+  <img src="assets/quadra-itch-cover-630x500.png" alt="Quadra Arena" width="600" />
+</p>
 
+## Screenshots
+<p align="center">
+  <img src="assets/quadra-screenshot-1-home.png" width="23%" alt="Home Arena" />
+  <img src="assets/quadra-screenshot-2-online.png" width="23%" alt="Online Rooms" />
+  <img src="assets/quadra-screenshot-3-heroes.png" width="23%" alt="68 Heroes" />
+  <img src="assets/quadra-screenshot-4-trophies.png" width="23%" alt="Trophies" />
+</p>
 **Live App:** [eternity-009.github.io/Quadra-Arena](https://eternity-009.github.io/Quadra-Arena/)
 
 Quadra Arena is an offline-first competitive mini-game platform featuring full-screen mobile gameplay, 10 UI languages, adaptive learning, and local 2-player split-screen battles.
