@@ -1,6 +1,8 @@
 # Quadra Arena — 4-in-1 Offline Strategy, Math & Vocab PWA
-Click to download apk:
+𝐂𝐥𝐢𝐜𝐤 𝐭𝐡𝐞 𝐥𝐢𝐧𝐤 𝐭𝐨 𝐝𝐨𝐰𝐧𝐥𝐨𝐚𝐝 𝐚𝐩𝐤:
 https://github.com/Eternity-009/Quadra-Arena/releases/download/v1.0.0/Quadra.Arena.apk
+𝐂𝐥𝐢𝐜𝐤 𝐡𝐞𝐫𝐞 𝐭𝐨 𝐩𝐥𝐚𝐲 𝐢𝐧 𝐛𝐫𝐨𝐰𝐬𝐞𝐫:
+https://eternity-009.github.io/Quadra-Arena/
 <p align="center">
   <img src="assets/quadra-itch-cover-630x500.png" alt="Quadra Arena" width="600" />
 </p>
