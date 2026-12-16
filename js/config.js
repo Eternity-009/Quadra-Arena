@@ -1,8 +1,8 @@
 /**
- * QUADRA ARENA v2.7 — Central Configuration
+ * QUADRA ARENA v3.0.0 — Central Configuration
  */
 
-export const APP_VERSION = '2.8.1';
+export const APP_VERSION = '3.0.0';
 
 export const GAME_MODES = {
   TIC_TAC_TOE: 'tic_tac_toe',
@@ -117,7 +117,7 @@ export const LEXI_DUEL_CONFIG = {
   singlePlayerTimers: { easy: 12, medium: 9, hard: 7 },
   targetScore: 8,
   wrongPenaltyMs: 1200,
-  meaningReadDurationMs: 4200,
+  meaningReadDurationMs: 9000,
 };
 
 export const AI_DIFFICULTIES = [

@@ -1,5 +1,5 @@
 /**
- * QUADRA ARENA v2.4 — Procedural Royal-Arcade Audio & 3-Track BGM Sequencer
+ * QUADRA ARENA v3.0.0 — Procedural Royal-Arcade Audio & 3-Track BGM Sequencer
  * 100% original Web Audio synthesis (zero external audio files, works offline):
  *   1. Royal Groove (Default) — Upbeat Ludo-style marimba/kalimba melody, bass & snappy percussion
  *   2. Neon Phonk — Energetic arcade synthwave bassline, metallic lead hook & punchy drums
@@ -13,6 +13,10 @@ export const BGM_TRACKS = [
   { id: 'cartoon_boing', name: 'Cartoon Boing', bpm: 132 },
   { id: 'duck_quack', name: 'Duck Quack', bpm: 120 },
   { id: 'silly_kazoo', name: 'Silly Kazoo', bpm: 126 },
+  { id: 'cyber_pulse', name: 'Cyber Pulse', bpm: 130 },
+  { id: 'arcade_hero', name: 'Arcade Hero', bpm: 136 },
+  { id: 'boss_rush', name: 'Boss Rush', bpm: 138 },
+  { id: 'retro_synth', name: 'Retro Synth', bpm: 116 },
 ];
 
 class SoundManager {
@@ -26,6 +30,19 @@ class SoundManager {
     this.musicStep = 0;
     this.musicPlaying = false;
     this._noiseBuf = null;
+    this._wasPlayingBeforeHidden = false;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          this._wasPlayingBeforeHidden = this.musicPlaying;
+          if (this.musicPlaying) this.stopMusic();
+        } else if (this._wasPlayingBeforeHidden && !this.masterMuted && this.musicVolume > 0.01) {
+          this._wasPlayingBeforeHidden = false;
+          this.unlock();
+          this.startMusic();
+        }
+      });
+    }
   }
 
   configure({ masterMuted, sfxVolume, musicVolume, musicTrack }) {
@@ -317,6 +334,57 @@ class SoundManager {
     if (i % 2 === 1) this._hat(0.05, i % 8 === 7);
   }
 
+  _stepCyberPulse(s) {
+    const i = s % 32;
+    const arp = [
+      220, 329.63, 440, 659.25, 440, 329.63, 261.63, 392,
+      293.66, 440, 587.33, 880, 587.33, 440, 329.63, 493.88,
+      220, 329.63, 440, 659.25, 523.25, 392, 261.63, 392,
+      196, 293.66, 392, 587.33, 493.88, 392, 329.63, 246.94,
+    ];
+    this._tone(arp[i], 0.14, { type: 'sawtooth', gain: 0.11, isMusic: true, filterFreq: 1850 });
+    if (i % 4 === 0) this._kick(0.26);
+    if (i % 8 === 4) this._snare(0.14);
+    if (i % 2 === 1) this._hat(0.06, i % 4 === 3);
+  }
+
+  _stepArcadeHero(s) {
+    const i = s % 32;
+    const lead = [
+      523.25, 659.25, 783.99, 1046.5, 0, 783.99, 880, 783.99,
+      659.25, 587.33, 523.25, 0, 587.33, 659.25, 783.99, 0,
+      880, 1046.5, 1174.66, 1046.5, 880, 783.99, 659.25, 523.25,
+      587.33, 659.25, 783.99, 659.25, 523.25, 0, 523.25, 0,
+    ];
+    if (lead[i]) this._tone(lead[i], 0.13, { type: 'square', gain: 0.09, isMusic: true, filterFreq: 2100 });
+    if (i % 4 === 0) this._tone(130.81, 0.18, { type: 'triangle', gain: 0.22, isMusic: true, filterFreq: 420 });
+    if (i % 4 === 0) this._kick(0.22);
+    if (i % 8 === 4) this._snare(0.13);
+    if (i % 2 === 1) this._hat(0.05, false);
+  }
+
+
+  _stepBossRush(s) {
+    const i = s % 16;
+    const bass = [110, 110, 130.81, 146.83, 110, 110, 164.81, 146.83];
+    const lead = [440, 523.25, 659.25, 587.33, 440, 0, 659.25, 880, 783.99, 659.25, 587.33, 523.25, 440, 523.25, 659.25, 0];
+    if (i % 4 === 0) this._kick(0.28);
+    if (i % 4 === 2) this._snare(0.16);
+    this._hat(0.05, i % 4 === 3);
+    if (i % 2 === 0) this._tone(bass[(i / 2) % bass.length], 0.14, { type: 'sawtooth', gain: 0.14, isMusic: true, filterFreq: 950 });
+    if (lead[i]) this._tone(lead[i], 0.11, { type: 'square', gain: 0.1, isMusic: true, filterFreq: 2200 });
+  }
+
+  _stepRetroSynth(s) {
+    const i = s % 16;
+    const arp = [261.63, 329.63, 392, 523.25, 293.66, 349.23, 440, 587.33, 220, 261.63, 329.63, 440, 196, 246.94, 293.66, 392];
+    if (i % 8 === 0) this._kick(0.22);
+    if (i % 8 === 4) this._snare(0.11);
+    if (i % 2 === 0) this._hat(0.04, false);
+    this._tone(arp[i], 0.18, { type: 'triangle', gain: 0.13, isMusic: true, filterFreq: 1800 });
+    if (i % 4 === 0) this._tone(arp[i] * 0.5, 0.34, { type: 'sine', gain: 0.16, isMusic: true, filterFreq: 500 });
+  }
+
   startMusic() {
     if (this.musicPlaying || this.masterMuted || this.musicVolume <= 0.01) return;
     if (!this.ctx || this.ctx.state !== 'running') return;
@@ -333,6 +401,10 @@ class SoundManager {
       else if (this.trackId === 'cartoon_boing') this._stepCartoonBoing(this.musicStep);
       else if (this.trackId === 'duck_quack') this._stepDuckQuack(this.musicStep);
       else if (this.trackId === 'silly_kazoo') this._stepSillyKazoo(this.musicStep);
+      else if (this.trackId === 'cyber_pulse') this._stepCyberPulse(this.musicStep);
+      else if (this.trackId === 'arcade_hero') this._stepArcadeHero(this.musicStep);
+      else if (this.trackId === 'boss_rush') this._stepBossRush(this.musicStep);
+      else if (this.trackId === 'retro_synth') this._stepRetroSynth(this.musicStep);
       else this._stepRoyalGroove(this.musicStep);
       this.musicStep += 1;
     }, stepMs);
@@ -409,6 +481,66 @@ class SoundManager {
     notes.forEach((n, i) => {
       this._tone(n, 0.2, { type: 'sine', gain: 0.2, delay: i * 0.075 });
     });
+  }
+
+  playOnlinePing() {
+    this.unlock();
+    this._tone(740, 0.09, { type: 'sine', gain: 0.16 });
+    this._tone(987.77, 0.14, { type: 'triangle', gain: 0.18, delay: 0.07 });
+  }
+
+  playCombo() {
+    this.unlock();
+    const notes = [587.33, 783.99, 987.77, 1174.66];
+    notes.forEach((n, i) => {
+      this._tone(n, 0.14, { type: 'triangle', gain: 0.22, delay: i * 0.055 });
+    });
+  }
+
+  playVsClash() {
+    this.unlock();
+    this._tone(160, 0.22, { type: 'sawtooth', gain: 0.22, endFreq: 75, filterFreq: 700 });
+    this._tone(523.25, 0.16, { type: 'triangle', gain: 0.2, delay: 0.05 });
+    this._tone(783.99, 0.22, { type: 'triangle', gain: 0.22, delay: 0.11 });
+  }
+
+  playTurnSwitch() {
+    this.unlock();
+    this._tone(480, 0.08, { type: 'sine', gain: 0.16, endFreq: 680 });
+    this._tone(720, 0.11, { type: 'triangle', gain: 0.16, delay: 0.05 });
+  }
+
+
+  playCorrectChime() {
+    this.unlock();
+    this._tone(659.25, 0.09, { type: 'triangle', gain: 0.22 });
+    this._tone(880, 0.11, { type: 'triangle', gain: 0.22, delay: 0.065 });
+    this._tone(1318.5, 0.18, { type: 'sine', gain: 0.22, delay: 0.13 });
+  }
+
+  playGameSelect() {
+    this.unlock();
+    this._tone(440, 0.06, { type: 'sine', gain: 0.16 });
+    this._tone(660, 0.09, { type: 'triangle', gain: 0.16, delay: 0.045 });
+  }
+
+  playMatchStart() {
+    this.unlock();
+    this._tone(523.25, 0.08, { type: 'triangle', gain: 0.18 });
+    this._tone(659.25, 0.08, { type: 'triangle', gain: 0.18, delay: 0.08 });
+    this._tone(783.99, 0.09, { type: 'triangle', gain: 0.2, delay: 0.16 });
+    this._tone(1046.5, 0.22, { type: 'sine', gain: 0.24, delay: 0.24 });
+  }
+
+  playPop() {
+    this.unlock();
+    this._tone(540, 0.045, { type: 'sine', gain: 0.14 });
+    this._tone(760, 0.055, { type: 'sine', gain: 0.12, delay: 0.035 });
+  }
+
+  playErrorBuzz() {
+    this.unlock();
+    this._tone(190, 0.14, { type: 'sawtooth', gain: 0.18, endFreq: 130, filterFreq: 650 });
   }
 }
 

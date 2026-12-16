@@ -1,11 +1,14 @@
 /**
- * QUADRA ARENA v2.9.0 — Real-Time Online Multiplayer & Leaderboard (Firebase Auth + RTDB)
- * - Pre-configured with Quadra Arena Singapore Realtime Database (zero user setup)
- * - Full room lifecycle: create, join, live lobby sync, start/rematch, moves, emotes, leave
- * - Graceful "Rooms Busy" safeguard when free-tier concurrent slots are full or network times out
+ * QUADRA ARENA v3.0.0 — Pro Real-Time Online Multiplayer Engine (Firebase Auth + RTDB)
+ * - Atomic runTransaction for guest slot claiming & authoritative quiz round winners
+ * - Live presence (connected vs left vs reconnecting) with awaited onDisconnect
+ * - Exact-position session reconnect after network drops or reloads
+ * - 2-Way Rematch handshake + Play Another Game Together coordination
+ * - Graceful "Rooms Busy" safeguard when Spark free-tier slots are saturated
  */
 
 const CONFIG_STORAGE_KEY = 'qa_firebase_config';
+const SESSION_ROOM_KEY = 'qa_active_online_room';
 const CONNECT_TIMEOUT_MS = 8000;
 
 export const DEFAULT_FIREBASE_CONFIG = {
@@ -67,6 +70,42 @@ export class OnlineMultiplayerService {
     this.currentRoomCode = null;
     this.currentRole = null; // 'host' | 'guest'
     this._unsubRoom = null;
+    this._unsubConn = null;
+    this._heartbeatTimer = null;
+    this._serverOffsetMs = 0;
+  }
+
+  nowServerMs() {
+    return Date.now() + (this._serverOffsetMs || 0);
+  }
+
+  _startHeartbeat(code, role) {
+    this._stopHeartbeat();
+    if (!this.db || !this.sdk || !code || !role) return;
+    const { ref, update, serverTimestamp } = this.sdk.dbMod;
+    const playerRef = ref(this.db, `rooms/${code}/players/${role}`);
+    const beat = () => {
+      if (this.currentRoomCode !== code || this.currentRole !== role) {
+        this._stopHeartbeat();
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      update(playerRef, {
+        connected: true,
+        left: false,
+        heartbeatAt: this.nowServerMs(),
+        lastSeen: serverTimestamp(),
+      }).catch(() => {});
+    };
+    beat();
+    this._heartbeatTimer = setInterval(beat, 4000);
+  }
+
+  _stopHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
   }
 
   _loadSavedConfig() {
@@ -85,13 +124,38 @@ export class OnlineMultiplayerService {
     return DEFAULT_FIREBASE_CONFIG;
   }
 
+  saveSessionRoom(code, role) {
+    try {
+      if (typeof localStorage !== 'undefined' && code) {
+        localStorage.setItem(SESSION_ROOM_KEY, JSON.stringify({ code, role, ts: Date.now() }));
+      }
+    } catch {}
+  }
+
+  getSavedSessionRoom() {
+    try {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(SESSION_ROOM_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed?.code || Date.now() - (parsed.ts || 0) > 2 * 60 * 60 * 1000) {
+        localStorage.removeItem(SESSION_ROOM_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  clearSessionRoom() {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(SESSION_ROOM_KEY);
+    } catch {}
+  }
+
   isConfigured() {
-    return Boolean(
-      this.config &&
-        this.config.apiKey &&
-        this.config.databaseURL &&
-        this.config.projectId
-    );
+    return Boolean(this.config && this.config.apiKey && this.config.databaseURL && this.config.projectId);
   }
 
   isOnlineBrowser() {
@@ -157,12 +221,45 @@ export class OnlineMultiplayerService {
     }
   }
 
+  async _bindPresence(code, role) {
+    if (!this.db || !this.sdk || !code || !role) return;
+    const { ref, onValue, onDisconnect, update, serverTimestamp } = this.sdk.dbMod;
+    if (this._unsubConn) {
+      try { this._unsubConn(); } catch {}
+      this._unsubConn = null;
+    }
+    const playerRef = ref(this.db, `rooms/${code}/players/${role}`);
+    const connectedRef = ref(this.db, '.info/connected');
+
+    try {
+      const offsetRef = ref(this.db, '.info/serverTimeOffset');
+      onValue(offsetRef, (os) => {
+        if (typeof os.val() === 'number') this._serverOffsetMs = os.val();
+      });
+    } catch {}
+
+    try {
+      await onDisconnect(playerRef).update({ connected: false, lastSeen: serverTimestamp() });
+      await update(playerRef, { connected: true, left: false, heartbeatAt: this.nowServerMs(), lastSeen: serverTimestamp() });
+    } catch {}
+    this._startHeartbeat(code, role);
+
+    this._unsubConn = onValue(connectedRef, async (snap) => {
+      if (snap.val() === true && this.currentRoomCode === code && this.currentRole === role) {
+        try {
+          await onDisconnect(playerRef).update({ connected: false, lastSeen: serverTimestamp() });
+          await update(playerRef, { connected: true, left: false, lastSeen: serverTimestamp() });
+        } catch {}
+      }
+    });
+  }
+
   async createRoom({ gameMode, hostProfile, config = {} }) {
     const conn = await this.connect();
     if (!conn.connected) return { ok: false, busy: Boolean(conn.busy), error: conn.reason };
 
     try {
-      const { ref, set, onDisconnect, serverTimestamp } = this.sdk.dbMod;
+      const { ref, set, serverTimestamp } = this.sdk.dbMod;
       const code = generateRoomCode();
       const roomRef = ref(this.db, `rooms/${code}`);
 
@@ -187,16 +284,18 @@ export class OnlineMultiplayerService {
             mascotId: hostProfile.mascotId || 'sakura_chan',
             ready: true,
             connected: true,
+            left: false,
+            lastSeen: serverTimestamp(),
           },
         },
         turnUid: this.user.uid,
       };
 
       await withTimeout(set(roomRef, roomData));
-      onDisconnect(ref(this.db, `rooms/${code}/players/host/connected`)).set(false);
-
       this.currentRoomCode = code;
       this.currentRole = 'host';
+      this.saveSessionRoom(code, 'host');
+      await this._bindPresence(code, 'host');
       return { ok: true, code, role: 'host', room: roomData };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
@@ -212,7 +311,7 @@ export class OnlineMultiplayerService {
     if (cleanCode.length !== 6) return { ok: false, error: 'INVALID_ROOM_CODE' };
 
     try {
-      const { ref, get, update, onDisconnect } = this.sdk.dbMod;
+      const { ref, get, runTransaction, serverTimestamp } = this.sdk.dbMod;
       const roomRef = ref(this.db, `rooms/${cleanCode}`);
       const snap = await withTimeout(get(roomRef));
       if (!snap.exists()) return { ok: false, error: 'ROOM_NOT_FOUND' };
@@ -221,15 +320,18 @@ export class OnlineMultiplayerService {
       if (room.expiresAt && Date.now() > room.expiresAt) {
         return { ok: false, error: 'ROOM_EXPIRED' };
       }
+
+      // Host reconnecting to their own room
       if (room.players?.host?.uid === this.user.uid) {
         this.currentRoomCode = cleanCode;
         this.currentRole = 'host';
-        return { ok: true, code: cleanCode, role: 'host', room };
-      }
-      if (room.players?.guest && room.players.guest.uid !== this.user.uid) {
-        return { ok: false, error: 'ROOM_FULL' };
+        this.saveSessionRoom(cleanCode, 'host');
+        await this._bindPresence(cleanCode, 'host');
+        return { ok: true, code: cleanCode, role: 'host', room, reconnected: true };
       }
 
+      // Atomic guest slot allocation via Firebase Transaction (prevents simultaneous join race)
+      const guestRef = ref(this.db, `rooms/${cleanCode}/players/guest`);
       const guestData = {
         uid: this.user.uid,
         playerId: guestProfile.playerId || 'QA-GUEST',
@@ -237,18 +339,33 @@ export class OnlineMultiplayerService {
         mascotId: guestProfile.mascotId || 'shiba_kun',
         ready: true,
         connected: true,
+        left: false,
+        lastSeen: serverTimestamp(),
       };
 
-      await withTimeout(update(ref(this.db, `rooms/${cleanCode}/players/guest`), guestData));
-      onDisconnect(ref(this.db, `rooms/${cleanCode}/players/guest/connected`)).set(false);
+      const txRes = await withTimeout(
+        runTransaction(guestRef, (currentGuest) => {
+          if (currentGuest === null || currentGuest.uid === this.user.uid || currentGuest.left === true) {
+            return guestData;
+          }
+          return; // Abort transaction: slot already taken by another user
+        })
+      );
+
+      if (!txRes.committed) {
+        return { ok: false, error: 'ROOM_FULL' };
+      }
 
       this.currentRoomCode = cleanCode;
       this.currentRole = 'guest';
+      this.saveSessionRoom(cleanCode, 'guest');
+      await this._bindPresence(cleanCode, 'guest');
+      const freshSnap = await withTimeout(get(roomRef));
       return {
         ok: true,
         code: cleanCode,
         role: 'guest',
-        room: { ...room, players: { ...(room.players || {}), guest: guestData } },
+        room: freshSnap.exists() ? freshSnap.val() : { ...room, players: { ...(room.players || {}), guest: guestData } },
       };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
@@ -256,14 +373,19 @@ export class OnlineMultiplayerService {
     }
   }
 
-  async startOnlineMatch(code, { gameMode, config, questions = null, matchSeq = 1 } = {}) {
+  async startOnlineMatch(code, { gameMode, config, questions = null, matchSeq = 1, firstPlayerIdx = 0 } = {}) {
     if (!this.db || !this.sdk || !code) return { ok: false, error: 'NOT_CONNECTED' };
     try {
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       const patch = {
         status: 'playing',
         matchSeq,
+        firstPlayerIdx: firstPlayerIdx === 1 ? 1 : 0,
         moves: null,
+        roundWinners: null,
+        rematchRequest: null,
+        nextGameProposal: null,
+        forfeitedBy: null,
         startedAt: serverTimestamp(),
       };
       if (gameMode) patch.gameMode = gameMode;
@@ -277,19 +399,154 @@ export class OnlineMultiplayerService {
     }
   }
 
-  async leaveRoom() {
+  // Authoritative atomic quiz round winner claim (prevents score divergence on simultaneous answers)
+  async claimQuizRound(code, matchSeq, roundIdx, playerIndex) {
+    if (!this.db || !this.sdk || !code) return { ok: false, won: false };
+    try {
+      const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
+      const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundIdx}`);
+      const txRes = await withTimeout(
+        runTransaction(roundRef, (current) => {
+          if (current !== null && current.matchSeq === matchSeq) {
+            return; // Already claimed for this match
+          }
+          return {
+            matchSeq,
+            roundIdx,
+            playerIndex,
+            uid: this.user.uid,
+            ts: serverTimestamp(),
+          };
+        })
+      );
+      return { ok: true, won: txRes.committed, winner: txRes.snapshot?.val() || null };
+    } catch {
+      return { ok: false, won: false };
+    }
+  }
+
+  async requestRematch(code) {
+    if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
+    try {
+      const { ref, update, serverTimestamp } = this.sdk.dbMod;
+      await withTimeout(
+        update(ref(this.db, `rooms/${code}`), {
+          rematchRequest: {
+            fromRole: this.currentRole,
+            fromUid: this.user.uid,
+            status: 'pending',
+            ts: serverTimestamp(),
+          },
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async respondRematch(code, accepted) {
+    if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
+    try {
+      const { ref, update, serverTimestamp } = this.sdk.dbMod;
+      await withTimeout(
+        update(ref(this.db, `rooms/${code}/rematchRequest`), {
+          status: accepted ? 'accepted' : 'declined',
+          respondedBy: this.currentRole,
+          respondedAt: serverTimestamp(),
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async proposeNextGame(code, gameMode, config) {
+    if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
+    try {
+      const { ref, update, serverTimestamp } = this.sdk.dbMod;
+      await withTimeout(
+        update(ref(this.db, `rooms/${code}`), {
+          nextGameProposal: {
+            fromRole: this.currentRole,
+            fromUid: this.user.uid,
+            gameMode,
+            config: JSON.parse(JSON.stringify(config || {})),
+            status: 'pending',
+            ts: serverTimestamp(),
+          },
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async respondNextGame(code, accepted) {
+    if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
+    try {
+      const { ref, update, serverTimestamp } = this.sdk.dbMod;
+      await withTimeout(
+        update(ref(this.db, `rooms/${code}/nextGameProposal`), {
+          status: accepted ? 'accepted' : 'declined',
+          respondedBy: this.currentRole,
+          respondedAt: serverTimestamp(),
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async claimDisconnectForfeit(code, disconnectedRole) {
+    if (!this.db || !this.sdk || !code || !disconnectedRole) return { ok: false };
+    try {
+      const { ref, update } = this.sdk.dbMod;
+      await withTimeout(
+        update(ref(this.db, `rooms/${code}`), {
+          forfeitedBy: disconnectedRole,
+          status: 'ended',
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async leaveRoom({ forfeitActiveMatch = false } = {}) {
+    this._stopHeartbeat();
     const code = this.currentRoomCode;
     const role = this.currentRole;
     if (this._unsubRoom) {
       try { this._unsubRoom(); } catch {}
       this._unsubRoom = null;
     }
+    if (this._unsubConn) {
+      try { this._unsubConn(); } catch {}
+      this._unsubConn = null;
+    }
     this.currentRoomCode = null;
     this.currentRole = null;
+    this.clearSessionRoom();
+
     if (code && role && this.db && this.sdk) {
       try {
-        const { ref, update } = this.sdk.dbMod;
-        await update(ref(this.db, `rooms/${code}/players/${role}`), { connected: false });
+        const { ref, update, onDisconnect, serverTimestamp } = this.sdk.dbMod;
+        try { await onDisconnect(ref(this.db, `rooms/${code}/players/${role}`)).cancel(); } catch {}
+        const patch = {
+          [`players/${role}/connected`]: false,
+          [`players/${role}/left`]: true,
+          [`players/${role}/lastSeen`]: serverTimestamp(),
+        };
+        if (forfeitActiveMatch) {
+          patch.forfeitedBy = role;
+          patch.status = 'ended';
+        }
+        await update(ref(this.db, `rooms/${code}`), patch);
       } catch {}
     }
   }
@@ -310,36 +567,39 @@ export class OnlineMultiplayerService {
     return unsub;
   }
 
-  async setReady(code, ready) {
-    if (!this.db || !this.currentRole) return false;
-    const { ref, update } = this.sdk.dbMod;
-    await update(ref(this.db, `rooms/${code}/players/${this.currentRole}`), { ready: Boolean(ready) });
-    return true;
-  }
-
   async submitMove(code, movePayload) {
-    if (!this.db || !this.user) return false;
-    const { ref, push, serverTimestamp } = this.sdk.dbMod;
-    const cleanPayload = JSON.parse(JSON.stringify(movePayload));
-    await push(ref(this.db, `rooms/${code}/moves`), {
-      uid: this.user.uid,
-      role: this.currentRole,
-      payload: cleanPayload,
-      ts: serverTimestamp(),
-    });
-    return true;
+    if (!this.db || !this.user) return { ok: false };
+    try {
+      const { ref, push, serverTimestamp } = this.sdk.dbMod;
+      const cleanPayload = JSON.parse(JSON.stringify(movePayload));
+      await withTimeout(
+        push(ref(this.db, `rooms/${code}/moves`), {
+          uid: this.user.uid,
+          role: this.currentRole,
+          payload: cleanPayload,
+          ts: serverTimestamp(),
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   }
 
   async sendEmote(code, emoteId) {
-    if (!this.db || !this.user) return false;
-    const { ref, push, serverTimestamp } = this.sdk.dbMod;
-    await push(ref(this.db, `rooms/${code}/emotes`), {
-      uid: this.user.uid,
-      role: this.currentRole,
-      emoteId,
-      ts: serverTimestamp(),
-    });
-    return true;
+    if (!this.db || !this.user) return { ok: false };
+    try {
+      const { ref, push, serverTimestamp } = this.sdk.dbMod;
+      await push(ref(this.db, `rooms/${code}/emotes`), {
+        uid: this.user.uid,
+        role: this.currentRole,
+        emoteId,
+        ts: serverTimestamp(),
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   }
 
   async fetchVerifiedLeaderboard(category = 'global') {

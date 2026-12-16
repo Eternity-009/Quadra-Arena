@@ -24,7 +24,7 @@ const STRINGS = {
     lobby_sub: 'Offline-Ready · 4 Competitive Modes',
     setup: 'Setup', start_match: 'Start Match', arena: 'Arena', exit: 'Exit',
     match_mode: 'Match Mode', difficulty: 'Difficulty', time_attack: 'Time Attack (Per Move)',
-    easy: 'Easy', medium: 'Medium', hard: 'Hard', solo_ai: 'Solo / vs AI', local_2p: 'Local 2P',
+    easy: 'Easy', medium: 'Medium', hard: 'Hard', solo_ai: 'Solo vs AI', local_2p: 'Local 2P',
     settings_title: 'Settings & Themes', settings_sub: 'Themes, language, music, packs & rules',
     language_sec: 'App Language (10 Languages)', themes_sec: 'Arena Themes (6 Palettes)',
     music_sec: 'Arena Music & Audio', bg_track: 'Background Track',

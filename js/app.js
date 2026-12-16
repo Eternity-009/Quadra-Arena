@@ -1,5 +1,5 @@
 /**
- * QUADRA ARENA v2.1 — Main Application Controller
+ * QUADRA ARENA v3.0.0 — Main Application Controller
  * Features:
  * - Play Store 3D Retro-Arcade UI
  * - 56 Collectible 3D-Shaded Characters across 6 Packs
@@ -35,11 +35,12 @@ import { LANGUAGES, setLanguage, getLanguage, cycleLanguage, t } from './i18n.js
 import { MathBlitzGame, setMathExpansion, getMathStats } from './games/mathBlitz.js';
 import { LexiDuelGame, setVocabExpansion, getVocabStats } from './games/lexiDuel.js';
 import { onlineService, FRIENDLY_EMOTES } from './online.js';
+import { fx } from './fx.js';
 
 const appState = {
   view: 'home',
   selectedGame: GAME_MODES.TIC_TAC_TOE,
-  activePackTab: 'vigilantes',
+  activePackTab: 'kawaii_anime',
   matchConfig: {
     vsAI: true,
     difficulty: 'medium',
@@ -62,9 +63,12 @@ const appState = {
   mathReveal: null,
   pendingWinnerFinalize: false,
   matchStartTime: 0,
+  turnFairness: { starter: 0, lastWinner: null, winStreak: 0 },
   onlineTab: 'rooms',
   onlineBusy: false,
   leaderboardFilter: 'global',
+  leaderboardEntries: null,
+  leaderboardLoading: false,
   online: {
     active: false,
     room: null,
@@ -81,7 +85,16 @@ const appState = {
     createTttVariant: 'classic',
     createDotDash: '5x4',
     createDifficulty: 'medium',
+    prevOpponentConnected: null,
+    prevOpponentLeft: false,
+    forfeitHandledSeq: -1,
+    victoryModalOpen: false,
+    startingMatchSeq: 0,
+    presenceTickId: null,
+    turnFairness: { starter: 0, lastWinner: null, winStreak: 0 },
+    pendingJoinCode: '',
   },
+  networkOffline: typeof navigator !== 'undefined' ? navigator.onLine === false : false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -170,6 +183,33 @@ function toggleMultiCat(current, clickedId) {
   return list.length ? list : ['all'];
 }
 
+function updateTurnFairness(tf, winner) {
+  if (!tf) return { switched: false, reason: null };
+  if (winner === 'draw') {
+    tf.starter = tf.starter === 0 ? 1 : 0;
+    tf.lastWinner = null;
+    tf.winStreak = 0;
+    return { switched: true, reason: 'draw' };
+  }
+  if (winner === 0 || winner === 1) {
+    if (tf.lastWinner === winner) {
+      tf.winStreak = (tf.winStreak || 0) + 1;
+    } else {
+      tf.lastWinner = winner;
+      tf.winStreak = 1;
+    }
+    if (tf.winStreak >= 3) {
+      tf.starter = winner === 0 ? 1 : 0;
+      tf.lastWinner = null;
+      tf.winStreak = 0;
+      return { switched: true, reason: 'streak_cap' };
+    }
+    tf.starter = winner;
+    return { switched: false, reason: 'winner_keeps' };
+  }
+  return { switched: false, reason: null };
+}
+
 function renderChrome() {
   const p = profileManager.profile;
   if (!p) return;
@@ -188,6 +228,14 @@ function renderChrome() {
   if (streakEl) streakEl.textContent = String(p.stats.currentStreak || 0);
   const langCodeEl = $('top-lang-code');
   if (langCodeEl) langCodeEl.textContent = getLanguage().code;
+  const audioBtn = $('top-audio-btn');
+  if (audioBtn) {
+    const muted = Boolean(profileManager.settings.masterMuted);
+    audioBtn.innerHTML = icon(muted ? 'volumeOff' : 'volumeOn', 18);
+    audioBtn.classList.toggle('muted', muted);
+    audioBtn.setAttribute('aria-label', muted ? 'Unmute Sound' : 'Mute Sound');
+    audioBtn.title = muted ? 'Sound Off — Tap to Unmute' : 'Sound On — Tap to Mute';
+  }
   const settingsBtn = $('top-settings-btn');
   if (settingsBtn) settingsBtn.innerHTML = icon('settings', 19);
 
@@ -210,12 +258,41 @@ function renderChrome() {
 
 function navigate(view) {
   soundManager.playClick();
+  if (view !== 'play' && appState.view === 'play' && appState.online.active && appState.activeGame && appState.activeGame.winner === null) {
+    openLeaveOnlineMatchConfirm();
+    return;
+  }
   if (view !== 'play') {
     cleanupActiveMatch();
     appState.online.active = false;
   }
   appState.view = view;
   document.addEventListener('pointerdown', () => soundManager.unlock(), { once: true });
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', () => {
+      appState.networkOffline = true;
+      if (appState.online.active || onlineService.currentRoomCode) {
+        showToast('No Internet', 'Connection lost — waiting to reconnect...', 3200);
+        render();
+      }
+    });
+    window.addEventListener('online', () => {
+      appState.networkOffline = false;
+      if (appState.online.active || onlineService.currentRoomCode) {
+        soundManager.playOnlinePing();
+        showToast('Back Online!', 'Connection restored.', 2200);
+        render();
+      }
+    });
+    try {
+      const qRoom = new URLSearchParams(window.location.search).get('room');
+      if (qRoom && /^[A-Za-z0-9]{6}$/.test(qRoom.trim())) {
+        appState.online.pendingJoinCode = qRoom.trim().toUpperCase();
+        appState.view = 'online';
+      }
+    } catch {}
+  }
+
   renderChrome();
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
@@ -298,30 +375,23 @@ function renderSetup() {
   const g = GAME_META[appState.selectedGame];
   const cfg = appState.matchConfig;
   const p = profileManager.profile;
-
+  const rivalMascot = cfg.p2Mascot === p.mascotId ? getDistinctRivalMascot(p.mascotId) : cfg.p2Mascot;
 
   return `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-      <button class="btn btn-secondary btn-sm" id="back-home-btn" type="button">${icon('back', 15)} ${escapeHtml(t('arena'))}</button>
-      <span class="game-badge">${escapeHtml(g.badge)}</span>
-    </div>
-
-    <section class="glass-card">
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
-        <div class="game-icon-box" style="--card-accent:${g.cardAccent};">${icon(g.icon, 24)}</div>
-        <div>
-          <h2 style="margin:0;font-size:1.25rem;font-weight:900;">${escapeHtml(g.name)} ${escapeHtml(t('setup'))}</h2>
-          <p style="margin:2px 0 0;color:var(--text-secondary);font-size:0.82rem;">${escapeHtml(g.subtitle)}</p>
+    <section class="glass-card setup-card">
+      <div class="setup-top-row">
+        <button class="btn btn-secondary btn-sm setup-back-btn" id="back-home-btn" type="button">${icon('back', 14)} ${escapeHtml(t('arena'))}</button>
+        <div class="setup-title-inline">
+          <div class="game-icon-box setup-icon-sm" style="--card-accent:${g.cardAccent};">${icon(g.icon, 18)}</div>
+          <h2 class="setup-heading">${escapeHtml(g.name)}</h2>
         </div>
+        <span class="game-badge setup-badge-sm">${escapeHtml(g.badge)}</span>
       </div>
 
       ${
         g.id === GAME_MODES.TIC_TAC_TOE
-          ? `<div class="setting-row">
-              <div>
-                <div style="font-weight:800;font-size:0.9rem;">Tic-Tac-Toe Evolution</div>
-                <div style="font-size:0.75rem;color:var(--text-secondary);">${escapeHtml(TTT_VARIANTS.find((v) => v.id === cfg.tttVariant)?.desc || '')}</div>
-              </div>
+          ? `<div class="setup-block">
+              <div class="setup-label">Evolution</div>
               <div class="seg-group">
                 ${TTT_VARIANTS.map((v) => `<button type="button" class="seg-btn ${cfg.tttVariant === v.id ? 'active' : ''}" data-set-ttt="${v.id}">${escapeHtml(v.label)}</button>`).join('')}
               </div>
@@ -329,28 +399,18 @@ function renderSetup() {
           : ''
       }
 
-      <div class="setting-row">
-        <div>
-          <div style="font-weight:800;font-size:0.9rem;">${escapeHtml(t('match_mode'))}</div>
-          <div style="font-size:0.75rem;color:var(--text-secondary);">
-            ${g.id === GAME_MODES.MATH_BLITZ || g.id === GAME_MODES.LEXI_DUEL ? 'Solo Timed vs AI or Face-to-Face Split-Screen 2P' : 'Solo vs AI or Local Pass-and-Play 2P'}
-          </div>
-        </div>
+      <div class="setup-block">
+        <div class="setup-label">${escapeHtml(t('match_mode'))}</div>
         <div class="seg-group">
-          <button type="button" class="seg-btn ${cfg.vsAI ? 'active' : ''}" data-set-vsai="true">${icon('cpu', 14)} ${escapeHtml(t('solo_ai'))}</button>
-          <button type="button" class="seg-btn ${!cfg.vsAI ? 'active' : ''}" data-set-vsai="false">${icon('users', 14)} ${escapeHtml(t('local_2p'))}</button>
+          <button type="button" class="seg-btn ${cfg.vsAI ? 'active' : ''}" data-set-vsai="true">${icon('cpu', 13)} ${escapeHtml(t('solo_ai'))}</button>
+          <button type="button" class="seg-btn ${!cfg.vsAI ? 'active' : ''}" data-set-vsai="false">${icon('users', 13)} ${escapeHtml(t('local_2p'))}</button>
         </div>
       </div>
 
       ${
         cfg.vsAI || g.id === GAME_MODES.MATH_BLITZ || g.id === GAME_MODES.LEXI_DUEL
-          ? `<div class="setting-row">
-              <div>
-                <div style="font-weight:800;font-size:0.9rem;">${escapeHtml(t('difficulty'))}</div>
-                <div style="font-size:0.75rem;color:var(--text-secondary);">
-                  ${g.id === GAME_MODES.MATH_BLITZ ? 'Easy/Medium: 4 Options · Hard: Direct 0–9 Numpad' : 'Sets AI strength and timer pace'}
-                </div>
-              </div>
+          ? `<div class="setup-block">
+              <div class="setup-label">${escapeHtml(t('difficulty'))}${g.id === GAME_MODES.MATH_BLITZ ? ' · <span style="opacity:0.75;font-weight:700;">Hard = Numpad</span>' : ''}</div>
               <div class="seg-group">
                 ${AI_DIFFICULTIES.map((d) => `<button type="button" class="seg-btn ${cfg.difficulty === d.id ? 'active' : ''}" data-set-diff="${d.id}">${escapeHtml(t(d.id))}</button>`).join('')}
               </div>
@@ -360,20 +420,14 @@ function renderSetup() {
 
       ${
         g.id === GAME_MODES.DOT_DASH
-          ? `<div class="setting-row">
-              <div><div style="font-weight:800;font-size:0.9rem;">Grid Presets</div></div>
+          ? `<div class="setup-block">
+              <div class="setup-label">Grid Size · ${cfg.dotDashRows}×${cfg.dotDashCols} (${(cfg.dotDashRows - 1) * (cfg.dotDashCols - 1)} boxes)</div>
               <div class="seg-group">
                 ${DOT_DASH_CONFIG.presets.map((pr) => `<button type="button" class="seg-btn ${cfg.dotDashRows === pr.rows && cfg.dotDashCols === pr.cols ? 'active' : ''}" data-dd-preset="${pr.rows}x${pr.cols}">${pr.label}</button>`).join('')}
               </div>
-            </div>
-            <div class="setting-row">
-              <div>
-                <div style="font-weight:800;font-size:0.9rem;">Custom Grid (${cfg.dotDashRows} × ${cfg.dotDashCols})</div>
-                <div style="font-size:0.75rem;color:var(--text-secondary);">${(cfg.dotDashRows - 1) * (cfg.dotDashCols - 1)} boxes</div>
-              </div>
-              <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
-                <label style="font-size:0.76rem;color:var(--text-secondary);">Rows: <input type="range" id="dd-rows-slider" min="${DOT_DASH_CONFIG.minRows}" max="${DOT_DASH_CONFIG.maxRows}" value="${cfg.dotDashRows}" style="width:92px;vertical-align:middle;" /></label>
-                <label style="font-size:0.76rem;color:var(--text-secondary);">Cols: <input type="range" id="dd-cols-slider" min="${DOT_DASH_CONFIG.minCols}" max="${DOT_DASH_CONFIG.maxCols}" value="${cfg.dotDashCols}" style="width:80px;vertical-align:middle;" /></label>
+              <div class="setup-sliders-row">
+                <label>R: <input type="range" id="dd-rows-slider" min="${DOT_DASH_CONFIG.minRows}" max="${DOT_DASH_CONFIG.maxRows}" value="${cfg.dotDashRows}" /></label>
+                <label>C: <input type="range" id="dd-cols-slider" min="${DOT_DASH_CONFIG.minCols}" max="${DOT_DASH_CONFIG.maxCols}" value="${cfg.dotDashCols}" /></label>
               </div>
             </div>`
           : ''
@@ -381,11 +435,8 @@ function renderSetup() {
 
       ${
         g.id === GAME_MODES.MATH_BLITZ
-          ? `<div class="setting-row">
-              <div>
-                <div style="font-weight:800;font-size:0.9rem;">Math Focus</div>
-                <div style="font-size:0.73rem;color:var(--text-secondary);">Tap to select or deselect multiple modes</div>
-              </div>
+          ? `<div class="setup-block">
+              <div class="setup-label">Math Focus <span style="opacity:0.7;font-weight:700;">(multi-select)</span></div>
               <div class="seg-group">
                 ${MATH_BLITZ_CONFIG.categories.map((c) => `<button type="button" class="seg-btn ${isCatActive(cfg.mathCategory, c.id) ? 'active' : ''}" data-math-cat="${c.id}">${c.label}</button>`).join('')}
               </div>
@@ -395,11 +446,8 @@ function renderSetup() {
 
       ${
         g.id === GAME_MODES.LEXI_DUEL
-          ? `<div class="setting-row">
-              <div>
-                <div style="font-weight:800;font-size:0.9rem;">Vocabulary Mode</div>
-                <div style="font-size:0.73rem;color:var(--text-secondary);">Tap to select or deselect multiple modes</div>
-              </div>
+          ? `<div class="setup-block">
+              <div class="setup-label">Vocabulary Mode <span style="opacity:0.7;font-weight:700;">(multi-select)</span></div>
               <div class="seg-group">
                 ${LEXI_DUEL_CONFIG.categories.map((c) => `<button type="button" class="seg-btn ${isCatActive(cfg.lexiCategory, c.id) ? 'active' : ''}" data-lexi-cat="${c.id}">${c.label}</button>`).join('')}
               </div>
@@ -409,8 +457,8 @@ function renderSetup() {
 
       ${
         g.supportsTimeAttack
-          ? `<div class="setting-row">
-              <div><div style="font-weight:800;font-size:0.9rem;">${escapeHtml(t('time_attack'))}</div></div>
+          ? `<div class="setup-block">
+              <div class="setup-label">${escapeHtml(t('time_attack'))}</div>
               <div class="seg-group">
                 ${TIME_ATTACK_CONFIG.perMoveOptions.map((o) => `<button type="button" class="seg-btn ${cfg.perMoveSec === o.seconds ? 'active' : ''}" data-set-time="${o.seconds}">${o.label}</button>`).join('')}
               </div>
@@ -418,17 +466,17 @@ function renderSetup() {
           : ''
       }
 
-      <div class="setup-vs-bar">
+      <div class="setup-vs-bar setup-vs-compact">
         <div class="setup-vs-side">
-          ${renderMascotHTML(p.mascotId, { size: 38, skinId: p.skinId })}
+          ${renderMascotHTML(p.mascotId, { size: 30, skinId: p.skinId })}
           <div style="min-width:0;">
             <div class="setup-vs-name">${escapeHtml(p.displayName)}</div>
             <div class="setup-vs-role">${escapeHtml(getMascot(p.mascotId).name)}</div>
           </div>
         </div>
-        <span style="font-size:0.75rem;font-weight:900;color:var(--accent-gold);">VS</span>
+        <span style="font-size:0.72rem;font-weight:900;color:var(--accent-gold);">VS</span>
         <div class="setup-vs-side right">
-          ${renderMascotHTML(cfg.p2Mascot === p.mascotId ? 'shiba_kun' : cfg.p2Mascot, { size: 38 })}
+          ${renderMascotHTML(rivalMascot, { size: 30 })}
           <div style="min-width:0;">
             <div class="setup-vs-name">${cfg.vsAI ? 'Arena AI' : 'Player 2'}</div>
             <div class="setup-vs-role">${cfg.vsAI ? cfg.difficulty.toUpperCase() : 'Local Rival'}</div>
@@ -436,9 +484,7 @@ function renderSetup() {
         </div>
       </div>
 
-      <div style="margin-top:20px;">
-        <button class="btn btn-primary" id="start-match-btn" type="button" style="width:100%;">${icon('play', 16)} Start Match</button>
-      </div>
+      <button class="btn btn-primary setup-start-btn" id="start-match-btn" type="button">${icon('play', 16)} Start Match</button>
     </section>
   `;
 }
@@ -447,7 +493,107 @@ function renderSetup() {
  * VIEW 3: ACTIVE GAMEPLAY ARENA
  * ============================================================================ */
 
-function startMatch(mode, isOnline = false) {
+function getDistinctRivalMascot(p1Id) {
+  const idx = MASCOT_LIST.findIndex((m) => m.id === p1Id);
+  const altIdx = idx >= 0 ? (idx + 3) % MASCOT_LIST.length : 1;
+  return MASCOT_LIST[altIdx]?.id || 'shiba_kun';
+}
+
+function showVsSplash(p1Name, p2Name, p1Mascot, p2Mascot) {
+  soundManager.playVsClash();
+  if (typeof document === 'undefined' || document.body.classList.contains('reduced-motion')) return;
+  const old = document.getElementById('vs-splash-overlay');
+  if (old) old.remove();
+  const el = document.createElement('div');
+  el.id = 'vs-splash-overlay';
+  el.className = 'vs-splash-overlay';
+  el.innerHTML = `
+    <div class="vs-splash-inner">
+      <div class="vs-side left">
+        ${renderMascotHTML(p1Mascot, { size: 68 })}
+        <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px;">${escapeHtml(p1Name)}</div>
+      </div>
+      <div class="vs-badge">VS</div>
+      <div class="vs-side right">
+        ${renderMascotHTML(p2Mascot, { size: 68 })}
+        <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px;">${escapeHtml(p2Name)}</div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 960);
+}
+
+function getOpponentPresence(room) {
+  if (!room || !onlineService.currentRole) return null;
+  const oppRole = onlineService.currentRole === 'host' ? 'guest' : 'host';
+  const opp = room.players?.[oppRole];
+  if (!opp) return { status: 'reconnecting', label: 'Waiting...', canClaimTimeout: false, oppRole };
+  if (opp.left) return { status: 'left', label: 'Left Match', canClaimTimeout: false, oppRole };
+  const lastBeat = typeof opp.heartbeatAt === 'number' ? opp.heartbeatAt : (typeof opp.lastSeen === 'number' ? opp.lastSeen : 0);
+  const staleMs = lastBeat > 0 ? Math.max(0, onlineService.nowServerMs() - lastBeat) : 0;
+  if (opp.connected === false || staleMs > 9500) {
+    const downSec = Math.max(1, Math.floor(staleMs / 1000));
+    const remSec = Math.max(0, 30 - downSec);
+    return {
+      status: 'reconnecting',
+      label: remSec > 0 ? `Reconnecting (${remSec}s)...` : 'Offline (30s+)',
+      canClaimTimeout: staleMs >= 30000 || (opp.connected === false && staleMs >= 25000),
+      oppRole,
+    };
+  }
+  return { status: 'online', label: 'Online', canClaimTimeout: false, oppRole };
+}
+
+function startPresenceWatcher() {
+  stopPresenceWatcher();
+  appState.online.presenceTickId = setInterval(() => {
+    if (!onlineService.currentRoomCode || !appState.online.room) {
+      stopPresenceWatcher();
+      return;
+    }
+    if ((appState.view === 'play' && appState.online.active && !appState.online.victoryModalOpen) || appState.view === 'online') {
+      const pres = getOpponentPresence(appState.online.room);
+      const pill = document.getElementById('live-opp-presence-pill');
+      if (pill && pres) {
+        pill.innerHTML = `<span class="presence-dot ${pres.status}"></span>${escapeHtml(pres.label)}`;
+      }
+      const claimBtn = document.getElementById('claim-timeout-win-btn');
+      if (claimBtn && pres) {
+        claimBtn.style.display = pres.canClaimTimeout && appState.activeGame?.winner === null ? 'inline-flex' : 'none';
+      }
+    }
+  }, 2000);
+}
+
+function stopPresenceWatcher() {
+  if (appState.online.presenceTickId) {
+    clearInterval(appState.online.presenceTickId);
+    appState.online.presenceTickId = null;
+  }
+}
+
+function openLeaveOnlineMatchConfirm() {
+  showModal(`
+    <div style="font-size:2.1rem;margin-bottom:8px;">⚠️</div>
+    <h2 style="margin:0 0 8px;font-size:1.25rem;font-weight:900;">Leave Online Match?</h2>
+    <p style="margin:0 0 18px;font-size:0.84rem;color:var(--text-secondary);">Your opponent will be notified immediately and win by forfeit.</p>
+    <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary btn-sm" id="stay-in-match-btn">Continue Playing</button>
+      <button type="button" class="btn btn-danger btn-sm" id="confirm-leave-match-btn">Leave Match</button>
+    </div>
+  `);
+  $('stay-in-match-btn')?.addEventListener('click', () => { soundManager.playClick(); closeModal(); });
+  $('confirm-leave-match-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    closeModal();
+    exitOnlineRoom(true);
+    showToast('Match Forfeited', 'You left the online room.');
+    navigate('online');
+  });
+}
+
+function startMatch(mode, isOnline = false, { skipSplash = false, firstPlayerIdx = null } = {}) {
   cleanupActiveMatch();
   if (!isOnline) {
     appState.online.active = false;
@@ -462,12 +608,19 @@ function startMatch(mode, isOnline = false) {
   appState.matchStartTime = Date.now();
 
   const cfg = appState.matchConfig;
-  if (cfg.p1Mascot === cfg.p2Mascot) cfg.p2Mascot = getMascot(cfg.p1Mascot).rival;
+  if (cfg.p1Mascot === cfg.p2Mascot) cfg.p2Mascot = getDistinctRivalMascot(cfg.p1Mascot);
+
+  const starter = isOnline
+    ? (firstPlayerIdx === 1 ? 1 : 0)
+    : (appState.turnFairness.starter === 1 ? 1 : 0);
 
   if (mode === GAME_MODES.TIC_TAC_TOE) {
     appState.activeGame = cfg.tttVariant === 'ultimate' ? new UltimateTacGame() : new BeastTacGame(cfg.tttVariant);
+    if (cfg.tttVariant === 'ultimate') appState.activeGame.reset(starter);
+    else appState.activeGame.reset(starter, cfg.tttVariant);
   } else if (mode === GAME_MODES.DOT_DASH) {
     appState.activeGame = new DotDashGame(cfg.dotDashRows, cfg.dotDashCols);
+    appState.activeGame.reset(cfg.dotDashRows, cfg.dotDashCols, starter);
   } else if (mode === GAME_MODES.MATH_BLITZ) {
     appState.activeGame = new MathBlitzGame({ category: cfg.mathCategory, difficulty: cfg.difficulty, vsAI: cfg.vsAI });
   } else if (mode === GAME_MODES.LEXI_DUEL) {
@@ -490,6 +643,34 @@ function startMatch(mode, isOnline = false) {
 
   renderChrome();
   render();
+  if (!skipSplash) {
+    soundManager.playMatchStart();
+    const room = appState.online.room;
+    const p1Name = isOnline ? (room?.players?.host?.displayName || 'Host') : profileManager.profile.displayName;
+    const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(cfg.p2Mascot).name} AI` : 'Player 2');
+    showVsSplash(p1Name, p2Name, cfg.p1Mascot, cfg.p2Mascot);
+  }
+
+  // If AI gets the first move (fair turn rotation), let AI open cleanly after splash
+  if (!isOnline && cfg.vsAI && starter === 1 && (mode === GAME_MODES.TIC_TAC_TOE || mode === GAME_MODES.DOT_DASH)) {
+    const delayMs = skipSplash ? 360 : 980;
+    appState.aiTimeoutId = setTimeout(() => {
+      const g = appState.activeGame;
+      if (!g || g.winner !== null || g.currentPlayer !== 1) return;
+      if (mode === GAME_MODES.TIC_TAC_TOE) {
+        if (cfg.tttVariant === 'ultimate') {
+          const mv = chooseUltimateTacMove(g, 1, cfg.difficulty);
+          if (mv) handleUltimateCell(mv.boardIdx, mv.cellIdx, true);
+        } else {
+          const mv = chooseBeastTacMove(g.board, 1, cfg.difficulty, { mode: g.mode, queues: g.queues });
+          if (mv !== -1) handleBeastTacCell(mv, true);
+        }
+      } else if (mode === GAME_MODES.DOT_DASH) {
+        const mv = chooseDotDashMove(g, cfg.difficulty);
+        if (mv) handleDotDashEdge(mv.type, mv.r, mv.c, true);
+      }
+    }, delayMs);
+  }
 }
 
 function startSoloQuizRoundTimer() {
@@ -549,6 +730,17 @@ function handleBoardTimeout() {
   }
 }
 
+function nextUnsolvedOnlineRoundIdx() {
+  const deckLen = appState.online.quizDeck.length || 1;
+  let nextIdx = (appState.online.quizRoundIdx + 1) % deckLen;
+  let guard = 0;
+  while (appState.online.quizRoundSolved.has(nextIdx) && guard < deckLen) {
+    nextIdx = (nextIdx + 1) % deckLen;
+    guard++;
+  }
+  return nextIdx;
+}
+
 function advanceLexiRoundNow() {
   if (appState.quizAdvanceId) {
     clearTimeout(appState.quizAdvanceId);
@@ -563,7 +755,7 @@ function advanceLexiRoundNow() {
   }
   if (!game) return;
   if (appState.online.active && appState.online.quizDeck.length > 0) {
-    appState.online.quizRoundIdx = (appState.online.quizRoundIdx + 1) % appState.online.quizDeck.length;
+    appState.online.quizRoundIdx = nextUnsolvedOnlineRoundIdx();
     game.currentQuestion = appState.online.quizDeck[appState.online.quizRoundIdx];
     game.round = appState.online.quizRoundIdx + 1;
     render();
@@ -595,7 +787,7 @@ function handleQuizTimeout() {
     };
     appState.pendingWinnerFinalize = res.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 1600);
+    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 4500);
     return;
   }
   render();
@@ -632,6 +824,7 @@ function renderPlayView() {
         <button class="btn btn-secondary btn-sm" id="exit-match-btn" type="button">${icon('back', 15)} Exit</button>
         <div style="font-weight:900;font-size:0.84rem;letter-spacing:0.02em;">${escapeHtml(headerTitle)}</div>
         <div style="display:flex;gap:6px;">
+          <button class="icon-btn" style="width:34px;height:34px;border-radius:10px;font-weight:900;font-size:0.9rem;" id="match-rules-btn" type="button" aria-label="How to Play" title="How to Play">?</button>
           <button class="icon-btn" style="width:34px;height:34px;border-radius:10px;" id="match-audio-btn" type="button" aria-label="Toggle Audio">${icon(profileManager.settings.masterMuted ? 'volumeOff' : 'volumeOn', 16)}</button>
           <button class="btn btn-secondary btn-sm" id="restart-match-btn" type="button">${icon('reset', 14)}</button>
         </div>
@@ -646,7 +839,7 @@ function renderPlayView() {
   const isP2Turn = !isSplitQuiz && game.winner === null && game.currentPlayer === 1;
 
   let p1Sub = getMascot(cfg.p1Mascot).name;
-  let p2Sub = cfg.vsAI ? `${cfg.difficulty.toUpperCase()} AI` : 'Local Rival';
+  let p2Sub = isOnline ? getMascot(cfg.p2Mascot).name : cfg.vsAI ? `${cfg.difficulty.toUpperCase()} AI` : 'Local Rival';
   if (mode === GAME_MODES.DOT_DASH) { p1Sub = `${game.scores[0]} Boxes`; p2Sub = `${game.scores[1]} Boxes`; }
   else if (mode === GAME_MODES.TIC_TAC_TOE && cfg.tttVariant === 'ultimate') {
     const sc = game.getBoardScoreSummary();
@@ -676,8 +869,9 @@ function renderPlayView() {
       <button class="btn btn-secondary btn-sm" id="exit-match-btn" type="button">${icon('back', 15)} Exit</button>
       <div style="font-weight:900;font-size:0.86rem;letter-spacing:0.02em;">${escapeHtml(headerTitle)}</div>
       <div style="display:flex;gap:6px;">
+        <button class="icon-btn" style="width:34px;height:34px;border-radius:10px;font-weight:900;font-size:0.9rem;" id="match-rules-btn" type="button" aria-label="How to Play" title="How to Play">?</button>
         <button class="icon-btn" style="width:34px;height:34px;border-radius:10px;" id="match-audio-btn" type="button" aria-label="Toggle Audio">${icon(profileManager.settings.masterMuted ? 'volumeOff' : 'volumeOn', 16)}</button>
-        <button class="btn btn-secondary btn-sm" id="restart-match-btn" type="button">${icon('reset', 14)}</button>
+        ${isOnline ? '' : `<button class="btn btn-secondary btn-sm" id="restart-match-btn" type="button">${icon('reset', 14)}</button>`}
       </div>
     </div>
 
@@ -695,14 +889,22 @@ function renderPlayView() {
 
     ${
       isOnline
-        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-            <span style="font-size:0.76rem;font-weight:900;padding:4px 10px;border-radius:999px;background:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)'};color:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? '#4ade80' : 'var(--text-secondary)'};">
-              ${isSplitQuiz ? '⚡ Live Race · First to ' + game.targetScore : game.currentPlayer === appState.online.myPlayerIdx ? '✨ Your Turn!' : "⏳ Opponent's Turn..."}
-            </span>
-            <div style="display:flex;gap:4px;">
-              ${FRIENDLY_EMOTES.slice(0, 4).map((em) => `<button type="button" class="btn btn-secondary btn-sm" style="padding:4px 8px;font-size:0.78rem;" data-send-emote="${em.id}" title="${escapeHtml(em.label)}">${em.icon}</button>`).join('')}
-            </div>
-          </div>`
+        ? (() => {
+            const pres = getOpponentPresence(onlineRoom);
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span style="font-size:0.74rem;font-weight:900;padding:4px 10px;border-radius:999px;background:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)'};color:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? '#4ade80' : 'var(--text-secondary)'};">
+                  ${game.winner !== null ? '🏆 Match Complete' : isSplitQuiz ? '⚡ Live Race · First to ' + game.targetScore : game.currentPlayer === appState.online.myPlayerIdx ? '✨ Your Turn!' : "⏳ Opponent's Turn..."}
+                </span>
+                ${pres ? `<span class="presence-pill" id="live-opp-presence-pill"><span class="presence-dot ${pres.status}"></span>${escapeHtml(pres.label)}</span>` : ''}
+                ${appState.networkOffline ? `<span class="presence-pill" style="border-color:#f87171;color:#fca5a5;"><span class="presence-dot left"></span>No Internet</span>` : ''}
+                <button type="button" class="btn btn-primary btn-sm" id="claim-timeout-win-btn" style="padding:4px 10px;font-size:0.72rem;display:${pres?.canClaimTimeout && game.winner === null ? 'inline-flex' : 'none'};">🏆 Claim Win</button>
+              </div>
+              <div style="display:flex;gap:4px;">
+                ${FRIENDLY_EMOTES.slice(0, 4).map((em) => `<button type="button" class="btn btn-secondary btn-sm" style="padding:4px 8px;font-size:0.78rem;" data-send-emote="${em.id}" title="${escapeHtml(em.label)}">${em.icon}</button>`).join('')}
+              </div>
+            </div>`;
+          })()
         : ''
     }
 
@@ -744,7 +946,19 @@ function renderBeastTacBoard() {
   return `<div class="beast-board-wrap"><div class="beast-grid">${cells}</div>${winSvg}</div>`;
 }
 
-function handleBeastTacCell(index, bypassLock = false, fromRemote = false) {
+async function submitOnlineMoveReliable(payload) {
+  const code = onlineService.currentRoomCode;
+  if (!code) return;
+  const delays = [0, 500, 1200, 2500];
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i] > 0) await new Promise((r) => setTimeout(r, delays[i]));
+    const res = await onlineService.submitMove(code, payload);
+    if (res?.ok) return;
+  }
+  showToast('Connection Unstable', 'Move sync delayed — check your internet or tap Reconnect.', 3400);
+}
+
+function handleBeastTacCell(index, bypassLock = false, fromRemote = false, silentReplay = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
@@ -755,15 +969,18 @@ function handleBeastTacCell(index, bypassLock = false, fromRemote = false) {
   if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
     const moveId = `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     appState.online.processedMoves.add(moveId);
-    onlineService.submitMove(onlineService.currentRoomCode, { type: 'bt', index, moveId }).catch(() => {});
+    submitOnlineMoveReliable({ type: 'bt', index, moveId });
   }
-  soundManager.playPlace(res.player);
-  render();
-  if (res.winner !== null) return finalizeMatch();
+  if (!silentReplay) {
+    soundManager.playPlace(res.player);
+    if (!fromRemote) fx.haptic(12);
+    render();
+  }
+  if (res.winner !== null && !silentReplay) return finalizeMatch();
   if (appState.activeTimer) appState.activeTimer.resetMoveTimer();
   if (cfg.vsAI && game.currentPlayer === 1) {
     appState.aiTimeoutId = setTimeout(() => {
-      const aiMove = chooseBeastTacMove(game.board, 1, cfg.difficulty);
+      const aiMove = chooseBeastTacMove(game.board, 1, cfg.difficulty, { mode: game.mode, queues: game.queues });
       if (aiMove !== -1) handleBeastTacCell(aiMove, true);
     }, 340);
   }
@@ -800,7 +1017,7 @@ function renderUltimateTacBoard() {
   return `<div class="ultimate-board">${miniBoardsHtml}</div>`;
 }
 
-function handleUltimateCell(boardIdx, cellIdx, bypassLock = false, fromRemote = false) {
+function handleUltimateCell(boardIdx, cellIdx, bypassLock = false, fromRemote = false, silentReplay = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
@@ -811,12 +1028,21 @@ function handleUltimateCell(boardIdx, cellIdx, bypassLock = false, fromRemote = 
   if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
     const moveId = `ut_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     appState.online.processedMoves.add(moveId);
-    onlineService.submitMove(onlineService.currentRoomCode, { type: 'ut', boardIdx, cellIdx, moveId }).catch(() => {});
+    submitOnlineMoveReliable({ type: 'ut', boardIdx, cellIdx, moveId });
   }
-  if (res.miniBoardJustClosed && res.miniBoardWinner !== 'draw') soundManager.playBoxCapture();
-  else soundManager.playPlace(res.player);
-  render();
-  if (res.winner !== null) return finalizeMatch();
+  if (!silentReplay) {
+    if (res.miniBoardJustClosed && res.miniBoardWinner !== 'draw') {
+      soundManager.playBoxCapture();
+      fx.haptic([18, 28, 22]);
+      fx.burst(undefined, undefined, res.player === 0 ? '#a78bfa' : '#fb7185', 18);
+      fx.popText('BOARD WON!', res.player === 0 ? '#a78bfa' : '#fb7185');
+    } else {
+      soundManager.playPlace(res.player);
+      if (!fromRemote) fx.haptic(10);
+    }
+    render();
+  }
+  if (res.winner !== null && !silentReplay) return finalizeMatch();
   if (appState.activeTimer) appState.activeTimer.resetMoveTimer();
   if (cfg.vsAI && game.currentPlayer === 1) {
     appState.aiTimeoutId = setTimeout(() => {
@@ -886,7 +1112,7 @@ function renderDotDashBoard() {
   return `<div class="dotdash-wrap"><svg class="dotdash-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet">${boxesSvg}${edgesSvg}${dotsSvg}</svg></div>`;
 }
 
-function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false) {
+function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false, silentReplay = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   if (!game || game.winner !== null) return;
@@ -897,12 +1123,22 @@ function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false) {
   if (appState.online.active && !fromRemote && onlineService.currentRoomCode) {
     const moveId = `dd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     appState.online.processedMoves.add(moveId);
-    onlineService.submitMove(onlineService.currentRoomCode, { type: 'dd', edgeType: type, r, c, moveId }).catch(() => {});
+    submitOnlineMoveReliable({ type: 'dd', edgeType: type, r, c, moveId });
   }
-  if (res.captured.length > 0) soundManager.playBoxCapture();
-  else soundManager.playPlace(res.player);
-  render();
-  if (res.winner !== null) return finalizeMatch();
+  if (!silentReplay) {
+    if (res.captured.length > 0) {
+      if (res.captured.length >= 2) soundManager.playCombo();
+      else soundManager.playBoxCapture();
+      fx.haptic([16, 26, 22]);
+      fx.burst(undefined, undefined, res.player === 0 ? '#38bdf8' : '#f43f5e', 16 + res.captured.length * 4);
+      fx.popText(res.captured.length > 1 ? `+${res.captured.length} CHAIN!` : '+1 BOX!', res.player === 0 ? '#38bdf8' : '#f43f5e');
+    } else {
+      soundManager.playPlace(res.player);
+      if (!fromRemote) fx.haptic(10);
+    }
+    render();
+  }
+  if (res.winner !== null && !silentReplay) return finalizeMatch();
   if (appState.activeTimer) appState.activeTimer.resetMoveTimer();
   if (cfg.vsAI && game.currentPlayer === 1) {
     appState.aiTimeoutId = setTimeout(() => {
@@ -940,8 +1176,10 @@ function renderMathControlsForPlayer(playerIdx) {
 function renderMathRevealHtml() {
   const r = appState.mathReveal;
   if (!r) return '';
-  const p1Name = profileManager.profile.displayName;
-  const who = r.winner === 0 ? p1Name : r.winner === 1 ? (appState.matchConfig.vsAI ? 'AI' : 'Player 2') : 'Answer';
+  const isOnline = appState.online.active && Boolean(appState.online.room);
+  const p1Name = isOnline ? (appState.online.room?.players?.host?.displayName || 'Host') : profileManager.profile.displayName;
+  const p2Name = isOnline ? (appState.online.room?.players?.guest?.displayName || 'Guest') : (appState.matchConfig.vsAI ? 'AI' : 'Player 2');
+  const who = r.winner === 0 ? p1Name : r.winner === 1 ? p2Name : 'Answer';
   return `
     <div class="meaning-card" style="width:100%;">
       <div class="meaning-head">
@@ -949,11 +1187,12 @@ function renderMathRevealHtml() {
           <span class="meaning-pos">${escapeHtml(r.category || 'Math Blitz')}</span>
           <span class="meaning-upgrade-pill" style="margin-left:8px;">✓ ${escapeHtml(who)}</span>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" data-math-next="true">${escapeHtml(t('next'))}</button>
+        ${isOnline ? `<span class="meaning-pos">Syncing…</span>` : `<button type="button" class="btn btn-primary btn-sm" data-math-next="true">${escapeHtml(t('next'))}</button>`}
       </div>
       <div style="font-size:clamp(1.35rem,5vw,1.9rem);font-weight:900;text-align:center;padding:12px 6px;letter-spacing:0.02em;">
         ${escapeHtml(r.prompt)} = <span style="color:var(--accent-gold);">${escapeHtml(r.answer)}</span>
       </div>
+      <div class="meaning-progress"><div class="meaning-progress-fill math-progress-fill"></div></div>
     </div>
   `;
 }
@@ -970,7 +1209,7 @@ function advanceMathRoundNow() {
   if (shouldFinalize) return finalizeMatch();
   if (!game) return;
   if (appState.online.active && appState.online.quizDeck.length > 0) {
-    appState.online.quizRoundIdx = (appState.online.quizRoundIdx + 1) % appState.online.quizDeck.length;
+    appState.online.quizRoundIdx = nextUnsolvedOnlineRoundIdx();
     game.currentQuestion = appState.online.quizDeck[appState.online.quizRoundIdx];
     game.round = appState.online.quizRoundIdx + 1;
     render();
@@ -1022,21 +1261,29 @@ function processMathResult(res) {
   if (appState.online.active) {
     if (res.correct) {
       const game = appState.activeGame;
-      // Undo local score increment so applyOnlineQuizWin handles both phones uniformly
+      // Undo local score increment — authoritative Firebase transaction decides round winner cleanly
       game.scores[res.playerIndex] = Math.max(0, game.scores[res.playerIndex] - 1);
       game.winner = null;
       const roundIdx = appState.online.quizRoundIdx;
-      onlineService.submitMove(onlineService.currentRoomCode, { type: 'quiz_win', roundIdx, playerIndex: appState.online.myPlayerIdx }).catch(() => {});
-      applyOnlineQuizWin(roundIdx, appState.online.myPlayerIdx);
+      const matchSeq = appState.online.matchSeq || 1;
+      onlineService.claimQuizRound(onlineService.currentRoomCode, matchSeq, roundIdx, appState.online.myPlayerIdx).then((tx) => {
+        if (tx?.ok && tx.winner && typeof tx.winner.playerIndex === 'number') {
+          applyOnlineQuizWin(roundIdx, tx.winner.playerIndex);
+        }
+      }).catch(() => {});
     } else {
-      soundManager.playLose();
+      soundManager.playErrorBuzz();
+      fx.haptic([24, 30, 24]);
       render();
       appState.lockRefreshIds.push(setTimeout(() => render(), MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
     }
     return;
   }
   if (res.correct) {
-    soundManager.playBoxCapture();
+    soundManager.playCorrectChime();
+    fx.haptic(16);
+    fx.burst(undefined, undefined, '#4ade80', 16);
+    fx.popText('+1!', '#4ade80');
     if (appState.activeTimer) appState.activeTimer.pause();
     appState.mathReveal = {
       prompt: res.solvedQuestion.prompt,
@@ -1046,9 +1293,9 @@ function processMathResult(res) {
     };
     appState.pendingWinnerFinalize = res.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 1100);
+    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 4000);
   } else {
-    soundManager.playLose();
+    soundManager.playErrorBuzz();
     render();
     appState.lockRefreshIds.push(setTimeout(() => render(), MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
   }
@@ -1065,7 +1312,7 @@ function renderMeaningBannerHtml() {
           <span class="meaning-pos">${escapeHtml(m.pos)}</span>
           ${m.everyday ? `<span class="meaning-upgrade-pill" style="margin-left:8px;">Instead of "${escapeHtml(m.everyday)}"</span>` : ''}
         </div>
-        <button type="button" class="btn btn-primary btn-sm" data-lexi-next="true">${escapeHtml(t('next'))}</button>
+        ${appState.online.active ? `<span class="meaning-pos">Syncing…</span>` : `<button type="button" class="btn btn-primary btn-sm" data-lexi-next="true">${escapeHtml(t('next'))}</button>`}
       </div>
       <p class="meaning-def">${escapeHtml(m.meaning)}</p>
       ${m.hindi ? `<div class="meaning-hindi">${escapeHtml(t('hindi_label'))}: ${escapeHtml(m.hindi)}</div>` : ''}
@@ -1137,10 +1384,15 @@ function handleLexiChoice(playerIdx, chosenOpt) {
       game.scores[playerIdx] = Math.max(0, game.scores[playerIdx] - 1);
       game.winner = null;
       const roundIdx = appState.online.quizRoundIdx;
-      onlineService.submitMove(onlineService.currentRoomCode, { type: 'quiz_win', roundIdx, playerIndex: appState.online.myPlayerIdx }).catch(() => {});
-      applyOnlineQuizWin(roundIdx, appState.online.myPlayerIdx);
+      const matchSeq = appState.online.matchSeq || 1;
+      onlineService.claimQuizRound(onlineService.currentRoomCode, matchSeq, roundIdx, appState.online.myPlayerIdx).then((tx) => {
+        if (tx?.ok && tx.winner && typeof tx.winner.playerIndex === 'number') {
+          applyOnlineQuizWin(roundIdx, tx.winner.playerIndex);
+        }
+      }).catch(() => {});
     } else {
-      soundManager.playLose();
+      soundManager.playErrorBuzz();
+      fx.haptic([24, 30, 24]);
       render();
       appState.lockRefreshIds.push(setTimeout(() => render(), LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
     }
@@ -1148,14 +1400,17 @@ function handleLexiChoice(playerIdx, chosenOpt) {
   }
 
   if (res.correct) {
-    soundManager.playBoxCapture();
+    soundManager.playCorrectChime();
+    fx.haptic(16);
+    fx.burst(undefined, undefined, '#4ade80', 16);
+    fx.popText('+1!', '#4ade80');
     if (appState.activeTimer) appState.activeTimer.pause();
     appState.meaningBanner = res.meaningCard;
     appState.pendingWinnerFinalize = res.winner !== null;
     render();
     appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), LEXI_DUEL_CONFIG.meaningReadDurationMs);
   } else {
-    soundManager.playLose();
+    soundManager.playErrorBuzz();
     render();
     appState.lockRefreshIds.push(setTimeout(() => render(), LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
   }
@@ -1165,8 +1420,91 @@ function handleLexiChoice(playerIdx, chosenOpt) {
  * MATCH RESOLUTION, ONLINE, TROPHIES, PROFILE (56 HEROES) & SETTINGS
  * ============================================================================ */
 
+function renderOnlineHandshakeHtml(room) {
+  if (!room || !onlineService.currentRole) return '';
+  const myRole = onlineService.currentRole;
+  const oppRole = myRole === 'host' ? 'guest' : 'host';
+  if (room.players?.[oppRole]?.left) {
+    return `<div class="rematch-banner" style="border-color:rgba(248,113,113,0.5);background:rgba(248,113,113,0.12);"><div style="font-weight:900;font-size:0.84rem;color:#fca5a5;">🔴 Opponent left the room.</div></div>`;
+  }
+  const rem = room.rematchRequest;
+  if (rem && rem.status === 'pending') {
+    if (rem.fromRole === myRole) {
+      return `<div class="rematch-banner"><div style="font-weight:900;font-size:0.84rem;">⏳ Rematch Request Sent</div><div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">Waiting for opponent to accept...</div></div>`;
+    }
+    return `
+      <div class="rematch-banner">
+        <div style="font-weight:900;font-size:0.88rem;margin-bottom:8px;">⚔️ Opponent wants a Rematch!</div>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button type="button" class="btn btn-primary btn-sm" data-accept-rematch="true">Accept</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-decline-rematch="true">Decline</button>
+        </div>
+      </div>`;
+  }
+  if (rem && rem.status === 'declined' && rem.fromRole === myRole) {
+    return `<div class="rematch-banner" style="border-color:rgba(248,113,113,0.5);background:rgba(248,113,113,0.12);"><div style="font-weight:900;font-size:0.82rem;color:#fca5a5;">Opponent declined the rematch.</div></div>`;
+  }
+
+  const prop = room.nextGameProposal;
+  if (prop && prop.status === 'pending') {
+    const targetName = GAME_META[prop.gameMode]?.name || 'Another Game';
+    if (prop.fromRole === myRole) {
+      return `<div class="rematch-banner"><div style="font-weight:900;font-size:0.84rem;">🎮 Proposed: ${escapeHtml(targetName)}</div><div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">Waiting for opponent to accept...</div></div>`;
+    }
+    return `
+      <div class="rematch-banner">
+        <div style="font-weight:900;font-size:0.88rem;margin-bottom:8px;">🎮 Switch to ${escapeHtml(targetName)}?</div>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button type="button" class="btn btn-primary btn-sm" data-accept-nextgame="true">Play Together</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-decline-nextgame="true">Decline</button>
+        </div>
+      </div>`;
+  }
+  return '';
+}
+
+function bindHandshakeButtons(container) {
+  if (!container) return;
+  container.querySelectorAll('[data-accept-rematch]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      if (!onlineService.currentRoomCode) return;
+      await onlineService.respondRematch(onlineService.currentRoomCode, true);
+    })
+  );
+  container.querySelectorAll('[data-decline-rematch]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      if (!onlineService.currentRoomCode) return;
+      await onlineService.respondRematch(onlineService.currentRoomCode, false);
+    })
+  );
+  container.querySelectorAll('[data-accept-nextgame]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      if (!onlineService.currentRoomCode) return;
+      await onlineService.respondNextGame(onlineService.currentRoomCode, true);
+    })
+  );
+  container.querySelectorAll('[data-decline-nextgame]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      if (!onlineService.currentRoomCode) return;
+      await onlineService.respondNextGame(onlineService.currentRoomCode, false);
+    })
+  );
+}
+
+function refreshVictoryHandshakeSlot() {
+  const slot = $('online-handshake-slot');
+  if (!slot || !appState.online.room) return;
+  slot.innerHTML = renderOnlineHandshakeHtml(appState.online.room);
+  bindHandshakeButtons(slot);
+}
+
 async function finalizeMatch(extra = {}) {
   const game = appState.activeGame;
+  if (!game) return;
   const mode = appState.selectedGame;
   const cfg = appState.matchConfig;
   const meta = GAME_META[mode];
@@ -1175,19 +1513,41 @@ async function finalizeMatch(extra = {}) {
   cleanupActiveMatch();
 
   const isOnline = appState.online.active;
+  const room = appState.online.room;
   const myIdx = isOnline ? appState.online.myPlayerIdx : 0;
-  const outcome = game.winner === myIdx ? 'win' : game.winner === 'draw' ? 'draw' : 'loss';
+  const outcome = extra.forfeitWin ? 'win' : game.winner === myIdx ? 'win' : game.winner === 'draw' ? 'draw' : 'loss';
+
+  // Fair First-Move Rotation (Draw switches starter; 3 consecutive wins rotates starter)
+  if ((mode === GAME_MODES.TIC_TAC_TOE || mode === GAME_MODES.DOT_DASH) && !extra.forfeitWin) {
+    const tf = isOnline ? appState.online.turnFairness : appState.turnFairness;
+    const tfRes = updateTurnFairness(tf, game.winner);
+    if (tfRes.switched) {
+      soundManager.playTurnSwitch();
+    }
+  }
   const matchId = `qa_${mode}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   let scoreSummary = '';
-  if (mode === GAME_MODES.DOT_DASH) scoreSummary = `${game.scores[0]}–${game.scores[1]} (${cfg.dotDashRows}×${cfg.dotDashCols})`;
+  if (extra.forfeitWin) {
+    scoreSummary = 'Opponent Left · Win by Forfeit';
+    onlineService.clearSessionRoom();
+  }
+  else if (mode === GAME_MODES.DOT_DASH) scoreSummary = `${game.scores[0]}–${game.scores[1]} (${cfg.dotDashRows}×${cfg.dotDashCols})`;
   else if (mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL) scoreSummary = `${game.scores[0]}–${game.scores[1]}`;
   else if (cfg.tttVariant === 'ultimate') { const sc = game.getBoardScoreSummary(); scoreSummary = `${sc.p1}–${sc.p2} boards`; }
   else scoreSummary = `${cfg.tttVariant === 'infinity' ? 'Infinity' : 'Classic'} · ${game.moveCount} moves`;
 
   const rec = await profileManager.recordMatch({
-    matchId, gameMode: mode, variant: mode === GAME_MODES.TIC_TAC_TOE ? cfg.tttVariant : null,
-    outcome, vsAI: cfg.vsAI, difficulty: cfg.difficulty, scoreSummary,
-    timeAttackEnabled: cfg.perMoveSec > 0, remainingSec, durationSec,
+    matchId,
+    gameMode: mode,
+    variant: mode === GAME_MODES.TIC_TAC_TOE ? cfg.tttVariant : null,
+    outcome,
+    vsAI: cfg.vsAI,
+    opponentType: isOnline ? 'Online' : undefined,
+    difficulty: cfg.difficulty,
+    scoreSummary,
+    timeAttackEnabled: cfg.perMoveSec > 0,
+    remainingSec,
+    durationSec,
   });
   renderChrome();
 
@@ -1195,39 +1555,115 @@ async function finalizeMatch(extra = {}) {
     soundManager.playAchievement();
     rec.newlyUnlocked.forEach((ach, i) => setTimeout(() => showToast(`Achievement Unlocked: ${ach.title}`, `${ach.description} (+${ach.points} pts)`), i * 600));
   }
-  if (outcome === 'win') soundManager.playWin();
-  else if (outcome === 'loss') soundManager.playLose();
-  else soundManager.playDraw();
+  if (outcome === 'win') {
+    soundManager.playWin();
+    fx.confetti(95);
+    fx.haptic([24, 40, 24, 40, 50]);
+  } else if (outcome === 'loss') {
+    soundManager.playLose();
+    fx.haptic([40, 30, 40]);
+  } else {
+    soundManager.playDraw();
+  }
 
-  const heading = outcome === 'win' ? 'VICTORY' : outcome === 'loss' ? (cfg.vsAI || isOnline ? 'DEFEAT' : 'PLAYER 2 WINS') : 'MATCH DRAWN';
+  const heading = outcome === 'win' ? 'VICTORY!' : outcome === 'loss' ? (cfg.vsAI || isOnline ? 'DEFEAT' : 'PLAYER 2 WINS') : 'MATCH DRAWN';
+  const p1Name = isOnline ? (room?.players?.host?.displayName || 'Host') : profileManager.profile.displayName;
+  const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(cfg.p2Mascot).name} AI` : 'Player 2');
+  const mins = Math.floor(durationSec / 60);
+  const secs = durationSec % 60;
+  const durLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  const starsHtml = outcome === 'win'
+    ? `<div class="victory-stars"><span>⭐</span><span>👑</span><span>⭐</span></div>`
+    : outcome === 'draw'
+      ? `<div class="victory-stars"><span>🤝</span></div>`
+      : `<div class="victory-stars"><span>⚔️</span></div>`;
 
+  appState.online.victoryModalOpen = true;
   showModal(`
-    <div style="margin-bottom:10px;">${renderMascotHTML(outcome === 'loss' ? cfg.p2Mascot : cfg.p1Mascot, { size: 78, skinId: outcome === 'win' ? profileManager.profile.skinId : 'classic' })}</div>
-    <div style="font-size:0.75rem;font-weight:900;letter-spacing:0.12em;color:var(--accent-secondary);text-transform:uppercase;">${escapeHtml(meta.name)} · ${escapeHtml(scoreSummary)}</div>
-    <h2 style="margin:6px 0 16px;font-size:1.55rem;font-weight:900;">${heading}</h2>
-    <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+    ${starsHtml}
+    <div style="font-size:0.74rem;font-weight:900;letter-spacing:0.12em;color:var(--accent-secondary);text-transform:uppercase;">${escapeHtml(meta.name)} · ${escapeHtml(durLabel)}</div>
+    <h2 style="margin:4px 0 8px;font-size:1.65rem;font-weight:900;color:${outcome === 'win' ? 'var(--accent-gold)' : 'var(--text-primary)'};">${heading}</h2>
+    <div class="victory-duel-row">
+      <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
+        ${renderMascotHTML(cfg.p1Mascot, { size: 46, skinId: isOnline ? 'classic' : profileManager.profile.skinId })}
+        <div style="font-size:0.75rem;font-weight:900;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p1Name)}</div>
+      </div>
+      <div style="font-size:0.86rem;font-weight:900;color:var(--accent-gold);">${escapeHtml(scoreSummary)}</div>
+      <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
+        ${renderMascotHTML(cfg.p2Mascot, { size: 46 })}
+        <div style="font-size:0.75rem;font-weight:900;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p2Name)}</div>
+      </div>
+    </div>
+    ${isOnline ? `<div id="online-handshake-slot">${renderOnlineHandshakeHtml(room)}</div>` : ''}
+    ${
+      isOnline
+        ? `<div id="switch-game-picker" style="display:none;margin-bottom:12px;padding:10px;border-radius:12px;background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2);">
+            <div style="font-size:0.74rem;font-weight:800;color:var(--text-secondary);margin-bottom:8px;">Pick Next Game Together</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+              ${Object.values(GAME_META).map((g) => `<button type="button" class="btn btn-secondary btn-sm" data-propose-game="${g.id}">${escapeHtml(g.name)}</button>`).join('')}
+            </div>
+          </div>`
+        : ''
+    }
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+      <button class="btn btn-primary btn-sm" id="modal-rematch-btn" type="button">${icon('reset', 14)} Rematch</button>
+      <button class="btn btn-secondary btn-sm" id="modal-switch-btn" type="button">🎮 Switch Game</button>
       <button class="btn btn-secondary btn-sm" id="modal-share-btn" type="button">${icon('share', 14)} Share</button>
       <button class="btn btn-secondary btn-sm" id="modal-home-btn" type="button">Arena</button>
-      <button class="btn btn-primary btn-sm" id="modal-rematch-btn" type="button">${icon('reset', 14)} Rematch</button>
     </div>
   `);
-  $('modal-share-btn')?.addEventListener('click', () => { copyTextSafe(`QUADRA ARENA · ${meta.name}: ${heading} (${scoreSummary})`); showToast('Result Copied', 'Ready to share.'); });
+
+  if (isOnline) bindHandshakeButtons($('online-handshake-slot'));
+
+  $('modal-share-btn')?.addEventListener('click', () => {
+    copyTextSafe(`QUADRA ARENA · ${meta.name}: ${heading} (${scoreSummary})`);
+    showToast('Result Copied', 'Ready to share.');
+  });
   $('modal-home-btn')?.addEventListener('click', () => {
+    appState.online.victoryModalOpen = false;
+  appState.online.startingMatchSeq = 0;
+  stopPresenceWatcher();
     closeModal();
-    if (isOnline) exitOnlineRoom();
+    if (isOnline) exitOnlineRoom(false);
     navigate('home');
   });
-  $('modal-rematch-btn')?.addEventListener('click', () => {
-    closeModal();
+  $('modal-switch-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
     if (isOnline) {
-      if (appState.online.role === 'host') {
-        hostStartOnlineMatch();
+      const picker = $('switch-game-picker');
+      if (picker) picker.style.display = picker.style.display === 'none' ? 'block' : 'none';
+    } else {
+      appState.online.victoryModalOpen = false;
+      closeModal();
+      navigate('home');
+    }
+  });
+  document.querySelectorAll('[data-propose-game]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      const targetMode = b.dataset.proposeGame;
+      if (!onlineService.currentRoomCode) return;
+      const nextCfg = { tttVariant: 'classic', dotDashRows: 5, dotDashCols: 4, difficulty: 'medium' };
+      await onlineService.proposeNextGame(onlineService.currentRoomCode, targetMode, nextCfg);
+      const picker = $('switch-game-picker');
+      if (picker) picker.style.display = 'none';
+      showToast('Game Proposed!', `Waiting for opponent to accept ${GAME_META[targetMode]?.name}.`);
+    })
+  );
+  $('modal-rematch-btn')?.addEventListener('click', async () => {
+    soundManager.playClick();
+    if (isOnline) {
+      if (!onlineService.currentRoomCode) return;
+      const rem = appState.online.room?.rematchRequest;
+      if (rem && rem.status === 'pending' && rem.fromRole !== appState.online.role) {
+        await onlineService.respondRematch(onlineService.currentRoomCode, true);
       } else {
-        if (onlineService.currentRoomCode) onlineService.sendEmote(onlineService.currentRoomCode, 'rematch').catch(() => {});
-        showToast('Rematch Requested!', 'Waiting for Host to start the next round.');
-        navigate('online');
+        await onlineService.requestRematch(onlineService.currentRoomCode);
+        showToast('Rematch Requested!', 'Waiting for opponent to accept.');
       }
     } else {
+      appState.online.victoryModalOpen = false;
+      closeModal();
       startMatch(mode);
     }
   });
@@ -1256,14 +1692,19 @@ function resetOnlineMatchTracking() {
   appState.online.quizRoundSolved = new Set();
 }
 
-function exitOnlineRoom() {
-  onlineService.leaveRoom();
+function exitOnlineRoom(forfeitActiveMatch = false) {
+  onlineService.leaveRoom({ forfeitActiveMatch });
   appState.online.active = false;
   appState.online.room = null;
   appState.online.role = null;
   appState.online.matchSeq = 0;
   appState.online.processedEmotes = new Set();
   appState.online.emotesInitialized = false;
+  appState.online.prevOpponentConnected = null;
+  appState.online.prevOpponentLeft = false;
+  appState.online.forfeitHandledSeq = -1;
+  appState.online.victoryModalOpen = false;
+  appState.online.turnFairness = { starter: 0, lastWinner: null, winStreak: 0 };
   resetOnlineMatchTracking();
 }
 
@@ -1279,20 +1720,42 @@ function generateSyncedQuizDeck(mode, difficulty, count = 30) {
   return deck;
 }
 
-function applyOnlineQuizWin(roundIdx, winnerIdx) {
+function applyOnlineQuizWin(roundIdx, winnerIdx, silentReplay = false) {
   const game = appState.activeGame;
   if (!game || game.winner !== null) return;
   if (appState.online.quizRoundSolved.has(roundIdx)) return;
   appState.online.quizRoundSolved.add(roundIdx);
+  if (!silentReplay && appState.quizAdvanceId) {
+    clearTimeout(appState.quizAdvanceId);
+    appState.quizAdvanceId = null;
+  }
+  appState.online.quizRoundIdx = Math.max(appState.online.quizRoundIdx, roundIdx);
 
   game.scores[winnerIdx] = (game.scores[winnerIdx] || 0) + 1;
   if (game.scores[winnerIdx] >= game.targetScore) {
     game.winner = winnerIdx;
   }
 
+  if (silentReplay) {
+    appState.online.quizRoundIdx = Math.max(appState.online.quizRoundIdx, roundIdx + 1);
+    const nextQ = appState.online.quizDeck[appState.online.quizRoundIdx];
+    if (nextQ) {
+      game.currentQuestion = nextQ;
+      game.round = appState.online.quizRoundIdx + 1;
+    }
+    return;
+  }
+
   const isMe = winnerIdx === appState.online.myPlayerIdx;
-  if (isMe) soundManager.playBoxCapture();
-  else soundManager.playLose();
+  if (isMe) {
+    soundManager.playBoxCapture();
+    fx.haptic(18);
+    fx.burst(undefined, undefined, '#4ade80', 18);
+    fx.popText('+1 POINT!', '#4ade80');
+  } else {
+    soundManager.playLose();
+    fx.popText('OPPONENT +1', '#fb7185');
+  }
 
   const q = appState.online.quizDeck[roundIdx] || game.currentQuestion;
   const room = appState.online.room;
@@ -1309,22 +1772,24 @@ function applyOnlineQuizWin(roundIdx, winnerIdx) {
     };
     appState.pendingWinnerFinalize = game.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 1300);
+    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 3600);
   } else if (appState.selectedGame === GAME_MODES.LEXI_DUEL) {
     appState.meaningBanner = q.entry || null;
     appState.pendingWinnerFinalize = game.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), 2600);
+    appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), 7000);
   }
 }
 
-function startOnlineMatchLocal(room) {
+function startOnlineMatchLocal(room, { silentReconnect = false } = {}) {
+  appState.online.victoryModalOpen = false;
   closeModal();
   appState.online.active = true;
   appState.online.room = room;
   appState.online.role = onlineService.currentRole;
   appState.online.myPlayerIdx = onlineService.currentRole === 'host' ? 0 : 1;
   appState.online.matchSeq = room.matchSeq || 1;
+  appState.online.forfeitHandledSeq = -1;
   resetOnlineMatchTracking();
   if (Array.isArray(room.questions)) {
     appState.online.quizDeck = room.questions;
@@ -1340,10 +1805,13 @@ function startOnlineMatchLocal(room) {
   appState.matchConfig.p1Mascot = room.players?.host?.mascotId || 'sakura_chan';
   appState.matchConfig.p2Mascot = room.players?.guest?.mascotId || 'shiba_kun';
   if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
-    appState.matchConfig.p2Mascot = getMascot(appState.matchConfig.p1Mascot).rival;
+    appState.matchConfig.p2Mascot = getDistinctRivalMascot(appState.matchConfig.p1Mascot);
   }
 
-  startMatch(room.gameMode, true);
+  const fpIdx = room.firstPlayerIdx === 1 ? 1 : 0;
+  appState.online.turnFairness.starter = fpIdx;
+  if (fpIdx === 1 && !silentReconnect) soundManager.playTurnSwitch();
+  startMatch(room.gameMode, true, { skipSplash: silentReconnect, firstPlayerIdx: fpIdx });
 
   if ((room.gameMode === GAME_MODES.MATH_BLITZ || room.gameMode === GAME_MODES.LEXI_DUEL) && appState.online.quizDeck.length > 0 && appState.activeGame) {
     appState.activeGame.currentQuestion = appState.online.quizDeck[0];
@@ -1352,31 +1820,97 @@ function startOnlineMatchLocal(room) {
   }
 }
 
-async function hostStartOnlineMatch() {
+async function hostStartOnlineMatch(override = {}) {
   const room = appState.online.room;
   const code = onlineService.currentRoomCode;
   if (!room || !code) return;
-  const mode = room.gameMode;
-  const cfg = room.config || {};
+  const mode = override.gameMode || room.gameMode;
+  const cfg = override.config || room.config || {};
   const nextSeq = (room.matchSeq || 0) + 1;
+  if (appState.online.startingMatchSeq >= nextSeq) return;
+  appState.online.startingMatchSeq = nextSeq;
   let questions = null;
   if (mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL) {
     questions = generateSyncedQuizDeck(mode, cfg.difficulty || 'medium', 30);
   }
-  const res = await onlineService.startOnlineMatch(code, { gameMode: mode, config: cfg, questions, matchSeq: nextSeq });
+  const firstPlayerIdx = appState.online.turnFairness?.starter === 1 ? 1 : 0;
+  const res = await onlineService.startOnlineMatch(code, { gameMode: mode, config: cfg, questions, matchSeq: nextSeq, firstPlayerIdx });
   if (!res.ok) {
     showToast('Could Not Start Match', 'Check your connection and try again.');
   }
 }
 
 function handleOnlineRoomSnapshot(room) {
-  if (!room) return;
-  const prevGuest = appState.online.room?.players?.guest;
+  if (!room) {
+    if (appState.online.room) {
+      exitOnlineRoom(false);
+      showToast('Room Closed', 'This online room is no longer active.');
+      if (appState.view === 'play') navigate('online');
+      else render();
+    }
+    return;
+  }
+  const prevRoom = appState.online.room;
+  const prevGuest = prevRoom?.players?.guest;
   appState.online.room = room;
 
-  if (!prevGuest && room.players?.guest && onlineService.currentRole === 'host') {
-    soundManager.playBoxCapture();
+  if ((!prevGuest || prevGuest.left) && room.players?.guest && !room.players.guest.left && onlineService.currentRole === 'host') {
+    soundManager.playOnlinePing();
     showToast('Opponent Joined!', `${room.players.guest.displayName || 'Friend'} is ready in the lobby.`);
+  }
+
+  // Track opponent live presence transitions (Online <-> Reconnecting <-> Left)
+  const oppRole = onlineService.currentRole === 'host' ? 'guest' : 'host';
+  const opp = room.players?.[oppRole];
+  if (opp) {
+    const oppName = opp.displayName || 'Opponent';
+    if (opp.left && !appState.online.prevOpponentLeft) {
+      appState.online.prevOpponentLeft = true;
+      soundManager.playLose();
+      showToast(`${oppName} Left Room`, 'Your opponent exited the match.');
+    } else if (!opp.left) {
+      appState.online.prevOpponentLeft = false;
+      if (appState.online.prevOpponentConnected === true && opp.connected === false) {
+        showToast(`${oppName} Reconnecting...`, 'Waiting for their network to recover.');
+      } else if (appState.online.prevOpponentConnected === false && opp.connected === true) {
+        soundManager.playOnlinePing();
+        showToast(`${oppName} Reconnected!`, 'Back in the arena.');
+      }
+      appState.online.prevOpponentConnected = opp.connected !== false;
+    }
+  }
+
+  // Handle opponent voluntary forfeit during active match
+  if (
+    room.forfeitedBy &&
+    room.forfeitedBy !== onlineService.currentRole &&
+    appState.online.active &&
+    appState.activeGame &&
+    appState.activeGame.winner === null &&
+    appState.online.forfeitHandledSeq !== (room.matchSeq || 1)
+  ) {
+    appState.online.forfeitHandledSeq = room.matchSeq || 1;
+    appState.activeGame.winner = appState.online.myPlayerIdx;
+    finalizeMatch({ forfeitWin: true });
+    return;
+  }
+
+  // Handle 2-way Rematch & Switch Game acceptance (Host launches next match automatically)
+  if (onlineService.currentRole === 'host') {
+    if (room.rematchRequest?.status === 'accepted' && prevRoom?.rematchRequest?.status !== 'accepted') {
+      hostStartOnlineMatch();
+    } else if (room.nextGameProposal?.status === 'accepted' && prevRoom?.nextGameProposal?.status !== 'accepted') {
+      hostStartOnlineMatch({ gameMode: room.nextGameProposal.gameMode, config: room.nextGameProposal.config });
+    }
+  }
+  if (room.rematchRequest?.status === 'pending' && room.rematchRequest.fromRole !== onlineService.currentRole && prevRoom?.rematchRequest?.status !== 'pending') {
+    soundManager.playOnlinePing();
+    showToast('⚔️ Rematch Request!', 'Opponent wants another round.');
+  }
+  if (room.nextGameProposal?.status === 'pending' && room.nextGameProposal.fromRole !== onlineService.currentRole && prevRoom?.nextGameProposal?.status !== 'pending') {
+    soundManager.playOnlinePing();
+    const gName = GAME_META[room.nextGameProposal.gameMode]?.name || 'another game';
+    showToast('🎮 Switch Game?', `Opponent invited you to play ${gName}.`);
   }
 
   // Handle live emotes
@@ -1405,36 +1939,72 @@ function handleOnlineRoomSnapshot(room) {
     appState.online.emotesInitialized = true;
   }
 
-  // Launch match when host starts or triggers rematch
+  // Launch match when host starts or triggers rematch / switch game
+  let justReconnected = false;
   if (room.status === 'playing' && (room.matchSeq || 1) > appState.online.matchSeq) {
-    startOnlineMatchLocal(room);
+    const hasExistingProgress = Boolean((room.moves && Object.keys(room.moves).length > 0) || (room.roundWinners && Object.keys(room.roundWinners).length > 0));
+    justReconnected = hasExistingProgress;
+    startOnlineMatchLocal(room, { silentReconnect: hasExistingProgress });
   }
 
-  // Apply incoming remote moves chronologically
-  if (appState.online.active && room.status === 'playing' && (room.matchSeq || 1) === appState.online.matchSeq && room.moves) {
-    const sortedMoves = Object.entries(room.moves).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const [mKey, mv] of sortedMoves) {
-      if (appState.online.processedMoves.has(mKey)) continue;
-      appState.online.processedMoves.add(mKey);
-      const p = mv?.payload;
-      if (!p) continue;
-      if (p.moveId && appState.online.processedMoves.has(p.moveId)) continue;
-      if (p.moveId) appState.online.processedMoves.add(p.moveId);
+  // Apply incoming remote moves chronologically (also replays exact board state on reconnect!)
+  if (appState.online.active && room.status === 'playing' && (room.matchSeq || 1) === appState.online.matchSeq) {
+    if (room.moves) {
+      const sortedMoves = Object.entries(room.moves).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const [mKey, mv] of sortedMoves) {
+        if (appState.online.processedMoves.has(mKey)) continue;
+        appState.online.processedMoves.add(mKey);
+        const p = mv?.payload;
+        if (!p) continue;
+        if (p.moveId && appState.online.processedMoves.has(p.moveId)) continue;
+        if (p.moveId) appState.online.processedMoves.add(p.moveId);
 
-      if (p.type === 'bt') handleBeastTacCell(p.index, true, true);
-      else if (p.type === 'ut') handleUltimateCell(p.boardIdx, p.cellIdx, true, true);
-      else if (p.type === 'dd') handleDotDashEdge(p.edgeType, p.r, p.c, true, true);
-      else if (p.type === 'quiz_win') applyOnlineQuizWin(p.roundIdx, p.playerIndex);
+        if (p.type === 'bt' || p.type === 'ut' || p.type === 'dd') {
+          const expectedIdx = mv?.role === 'host' ? 0 : mv?.role === 'guest' ? 1 : null;
+          const expectedUid = mv?.role ? room.players?.[mv.role]?.uid : null;
+          if (expectedUid && mv?.uid && mv.uid !== expectedUid) continue;
+          if (expectedIdx !== null && appState.activeGame && appState.activeGame.currentPlayer !== expectedIdx) continue;
+        }
+        if (p.type === 'bt') handleBeastTacCell(p.index, true, true, justReconnected);
+        else if (p.type === 'ut') handleUltimateCell(p.boardIdx, p.cellIdx, true, true, justReconnected);
+        else if (p.type === 'dd') handleDotDashEdge(p.edgeType, p.r, p.c, true, true, justReconnected);
+        else if (p.type === 'quiz_win') applyOnlineQuizWin(p.roundIdx, p.playerIndex, justReconnected);
+      }
+      if (justReconnected) {
+        render();
+        if (appState.activeGame && appState.activeGame.winner !== null) finalizeMatch();
+      }
+    }
+
+    // Apply authoritative atomic quiz roundWinners (v3.0.0)
+    if (room.roundWinners) {
+      const entries = Object.entries(room.roundWinners)
+        .map(([k, v]) => [Number(k), v])
+        .filter(([idx, v]) => Number.isFinite(idx) && v && v.matchSeq === appState.online.matchSeq)
+        .sort(([a], [b]) => a - b);
+      for (const [roundIdx, winObj] of entries) {
+        if (!appState.online.quizRoundSolved.has(roundIdx)) {
+          applyOnlineQuizWin(roundIdx, winObj.playerIndex, justReconnected);
+        }
+      }
+      if (justReconnected) {
+        render();
+        if (appState.activeGame && appState.activeGame.winner !== null) finalizeMatch();
+      }
     }
   }
 
-  if (appState.view === 'online') render();
+  if (appState.online.victoryModalOpen) refreshVictoryHandshakeSlot();
+  if (appState.view === 'online' || (appState.view === 'play' && appState.online.active && !appState.online.victoryModalOpen)) render();
 }
 
 function subscribeToActiveRoom(code) {
   appState.online.emotesInitialized = false;
   appState.online.processedEmotes = new Set();
+  appState.online.prevOpponentConnected = null;
+  appState.online.prevOpponentLeft = false;
   onlineService.subscribeRoom(code, handleOnlineRoomSnapshot);
+  startPresenceWatcher();
 }
 
 function renderOnlineLobbyCard() {
@@ -1451,6 +2021,8 @@ function renderOnlineLobbyCard() {
       : room.gameMode === GAME_MODES.DOT_DASH
         ? `${rc.dotDashRows || 5}×${rc.dotDashCols || 4} Grid`
         : `${String(rc.difficulty || 'medium').toUpperCase()} Race`;
+  const hostStatus = host?.left ? 'left' : host?.connected === false ? 'reconnecting' : 'online';
+  const guestStatus = guest?.left ? 'left' : guest?.connected === false ? 'reconnecting' : 'online';
 
   return `
     <div class="glass-card" style="padding:16px;border-color:var(--accent-primary);">
@@ -1459,24 +2031,27 @@ function renderOnlineLobbyCard() {
           <div style="font-size:0.72rem;font-weight:800;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.08em;">Live Room · ${escapeHtml(meta.name)} (${escapeHtml(subLabel)})</div>
           <div style="font-size:1.55rem;font-weight:900;letter-spacing:0.18em;color:var(--accent-gold);margin-top:2px;">${escapeHtml(code)}</div>
         </div>
-        <div style="display:flex;gap:8px;">
-          <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy Code</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="share-room-invite-btn">${icon('share', 13)} Invite</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="copy-room-code-btn">Copy</button>
           <button type="button" class="btn btn-secondary btn-sm" id="leave-room-btn" style="color:#f87171;">Leave</button>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;">
-        <div class="glass-card" style="padding:12px;text-align:center;border-color:var(--p1-color);">
+      ${renderOnlineHandshakeHtml(room)}
+
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-bottom:14px;">
+        <div class="glass-card" style="padding:10px;text-align:center;border-color:var(--p1-color);min-width:0;overflow:hidden;">
           <div style="display:flex;justify-content:center;margin-bottom:6px;">${renderMascotHTML(host?.mascotId || 'sakura_chan', { size: 44 })}</div>
           <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(host?.displayName || 'Host')}</div>
-          <div style="font-size:0.7rem;font-weight:800;color:#4ade80;margin-top:2px;">HOST · READY</div>
+          <div style="margin-top:4px;"><span class="presence-pill"><span class="presence-dot ${hostStatus}"></span>HOST</span></div>
         </div>
-        <div class="glass-card" style="padding:12px;text-align:center;border-color:${guest ? 'var(--p2-color)' : 'rgba(148,163,184,0.22)'};">
+        <div class="glass-card" style="padding:10px;text-align:center;border-color:${guest && !guest.left ? 'var(--p2-color)' : 'rgba(148,163,184,0.22)'};min-width:0;overflow:hidden;">
           ${
-            guest
+            guest && !guest.left
               ? `<div style="display:flex;justify-content:center;margin-bottom:6px;">${renderMascotHTML(guest.mascotId || 'shiba_kun', { size: 44 })}</div>
                  <div style="font-weight:900;font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(guest.displayName || 'Guest')}</div>
-                 <div style="font-size:0.7rem;font-weight:800;color:#4ade80;margin-top:2px;">JOINED · READY</div>`
+                 <div style="margin-top:4px;"><span class="presence-pill"><span class="presence-dot ${guestStatus}"></span>${guestStatus === 'reconnecting' ? 'SYNCING' : 'ONLINE'}</span></div>`
               : `<div style="height:44px;display:flex;align-items:center;justify-content:center;font-size:1.5rem;opacity:0.5;margin-bottom:6px;">⏳</div>
                  <div style="font-weight:800;font-size:0.82rem;color:var(--text-secondary);">Waiting for Friend</div>
                  <div style="font-size:0.68rem;color:var(--text-secondary);margin-top:2px;">Share code ${escapeHtml(code)}</div>`
@@ -1486,12 +2061,16 @@ function renderOnlineLobbyCard() {
 
       ${
         role === 'host'
-          ? `<button type="button" class="btn btn-primary" id="start-online-match-btn" style="width:100%;margin-bottom:10px;" ${guest ? '' : 'disabled'}>
-              ${guest ? '⚔️ Start Live Match' : 'Waiting for Friend to Join...'}
+          ? `<button type="button" class="btn btn-primary" id="start-online-match-btn" style="width:100%;margin-bottom:10px;" ${guest && !guest.left ? '' : 'disabled'}>
+              ${guest && !guest.left ? '⚔️ Start Live Match' : 'Waiting for Friend to Join...'}
             </button>`
-          : `<div style="text-align:center;padding:10px;border-radius:12px;background:rgba(139,92,246,0.12);font-size:0.82rem;font-weight:800;color:var(--accent-secondary);margin-bottom:10px;">
-              Connected! Waiting for Host to start the match...
-            </div>`
+          : host?.left
+            ? `<div style="text-align:center;padding:10px;border-radius:12px;background:rgba(248,113,113,0.14);border:1px solid rgba(248,113,113,0.4);font-size:0.82rem;font-weight:800;color:#fca5a5;margin-bottom:10px;">
+                🔴 Host left the room. Tap Leave to start or join another room.
+              </div>`
+            : `<div style="text-align:center;padding:10px;border-radius:12px;background:rgba(139,92,246,0.12);font-size:0.82rem;font-weight:800;color:var(--accent-secondary);margin-bottom:10px;">
+                Connected! Waiting for Host to start the match...
+              </div>`
       }
 
       <div style="display:flex;justify-content:center;gap:6px;flex-wrap:wrap;">
@@ -1504,6 +2083,7 @@ function renderOnlineLobbyCard() {
 function renderOnlineView() {
   const p = profileManager.profile;
   const inRoom = Boolean(onlineService.currentRoomCode && appState.online.room);
+  const savedSession = !inRoom ? onlineService.getSavedSessionRoom() : null;
   const cg = appState.online.createGame;
 
   let subConfigHtml = '';
@@ -1533,6 +2113,20 @@ function renderOnlineView() {
         </div>
       </div>
       ${
+        savedSession
+          ? `<div class="reconnect-banner">
+              <div>
+                <div style="font-weight:900;font-size:0.86rem;color:#4ade80;">⚡ Active Session Found · ${escapeHtml(savedSession.code)}</div>
+                <div style="font-size:0.74rem;color:var(--text-secondary);">Tap to jump right back to your exact match position.</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-primary btn-sm" id="reconnect-session-btn" data-code="${escapeHtml(savedSession.code)}">Reconnect</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="dismiss-session-btn">Dismiss</button>
+              </div>
+            </div>`
+          : ''
+      }
+      ${
         appState.onlineBusy
           ? `<div class="glass-card" style="background:rgba(245,158,11,0.12);border-color:var(--accent-gold);margin-bottom:14px;padding:12px 14px;">
               <div style="font-weight:900;color:var(--accent-gold);margin-bottom:3px;">Online Rooms Currently Busy</div>
@@ -1553,13 +2147,30 @@ function renderOnlineView() {
                 </div>
                 <div class="glass-card" style="padding:16px;">
                   <h3 style="margin:0 0 8px;font-size:1rem;">Join by Code</h3>
-                  <input id="join-room-input" class="field-input" maxlength="6" placeholder="Q7K9M2" style="text-transform:uppercase;letter-spacing:0.15em;font-weight:900;margin-bottom:10px;" />
+                  <input id="join-room-input" class="field-input" maxlength="6" placeholder="Q7K9M2" value="${escapeHtml(appState.online.pendingJoinCode || '')}" style="text-transform:uppercase;letter-spacing:0.15em;font-weight:900;margin-bottom:10px;" />
                   <button type="button" class="btn btn-secondary" id="join-room-btn" style="width:100%;">Join Room</button>
                 </div>
               </div>`
-          : `<div class="history-row">
-              <div style="display:flex;align-items:center;gap:10px;">${renderMascotHTML(p.mascotId, { size: 36, skinId: p.skinId })}<div><div style="font-weight:900;">${escapeHtml(p.displayName)}</div><div style="font-size:0.72rem;color:var(--text-secondary);">${escapeHtml(p.playerId)}</div></div></div>
-              <div style="text-align:right;"><div style="font-weight:900;color:var(--accent-gold);">${p.stats.wins} Wins</div><div style="font-size:0.72rem;color:var(--text-secondary);">Best Streak: ${p.stats.bestStreak}</div></div>
+          : `<div style="display:flex;flex-direction:column;gap:8px;">
+              <div class="history-row" style="border-color:var(--accent-gold);">
+                <div style="display:flex;align-items:center;gap:10px;">${renderMascotHTML(p.mascotId, { size: 36, skinId: p.skinId })}<div><div style="font-weight:900;">${escapeHtml(p.displayName)} <span style="font-size:0.68rem;color:var(--accent-gold);">(YOU)</span></div><div style="font-size:0.72rem;color:var(--text-secondary);">${escapeHtml(p.playerId)}</div></div></div>
+                <div style="text-align:right;"><div style="font-weight:900;color:var(--accent-gold);">${p.stats.wins} Wins</div><div style="font-size:0.72rem;color:var(--text-secondary);">Best Streak: ${p.stats.bestStreak}</div></div>
+              </div>
+              ${
+                appState.leaderboardLoading
+                  ? `<div style="text-align:center;padding:14px;font-size:0.82rem;color:var(--text-secondary);">Loading live global rankings…</div>`
+                  : Array.isArray(appState.leaderboardEntries) && appState.leaderboardEntries.length > 0
+                    ? appState.leaderboardEntries.map((entry, idx) => `
+                        <div class="history-row">
+                          <div style="display:flex;align-items:center;gap:10px;">
+                            <span style="font-weight:900;width:24px;color:${idx < 3 ? 'var(--accent-gold)' : 'var(--text-secondary)'};">#${idx + 1}</span>
+                            ${renderMascotHTML(entry.mascotId || 'sakura_chan', { size: 32 })}
+                            <div style="font-weight:800;">${escapeHtml(entry.displayName || 'Challenger')}</div>
+                          </div>
+                          <div style="font-weight:900;color:var(--accent-secondary);">${entry.score ?? entry.wins ?? 0} pts</div>
+                        </div>`).join('')
+                    : `<div style="text-align:center;padding:12px;font-size:0.78rem;color:var(--text-secondary);">Play online matches to rank on the verified global leaderboard.</div>`
+              }
             </div>`
       }
     </section>
@@ -1626,7 +2237,7 @@ function renderTrophiesView() {
 function openProfileModal() {
   const p = profileManager.profile;
   const s = p.stats;
-  const packChars = getMascotsByPack(appState.activePackTab);
+  const packChars = getMascotsByPack(appState.activePackTab).length ? getMascotsByPack(appState.activePackTab) : getMascotsByPack(MASCOT_PACKS[0].id);
 
   const bodyHtml = `
     <div style="display:flex;align-items:center;gap:12px;">
@@ -1736,10 +2347,70 @@ function openSettingsModal() {
   const st = profileManager.settings;
   const activeLang = getLanguage();
   const vStats = getVocabStats();
-  const mStats = getMathStats();
+  const musicOn = !st.masterMuted && (st.musicVolume ?? 0.3) > 0;
+  const sfxOn = !st.masterMuted && (st.sfxVolume ?? 0.8) > 0;
+  const hapticsOn = st.hapticsEnabled !== false;
+  const motionOn = Boolean(st.reducedMotion);
+  const activeTheme = themeEngine.getThemes().find((th) => th.id === st.themeId) || themeEngine.getThemes()[0];
+
   const bodyHtml = `
+    <div class="pro-quick-stack">
+      <button type="button" class="pro-quick-card" id="open-rulebook-btn">
+        <span class="pro-quick-left">${icon('book', 18)} <span>${escapeHtml(t('open_rules'))}</span></span>
+        <span class="pro-quick-tag">GUIDE</span>
+      </button>
+      <button type="button" class="pro-quick-card" id="open-stats-shortcut-btn">
+        <span class="pro-quick-left">${icon('stats', 18)} <span>Trophies &amp; Stats</span></span>
+        <span class="pro-quick-tag">${profileManager.profile?.stats?.wins || 0}W</span>
+      </button>
+    </div>
+
+    <div class="pro-setting-stack">
+      <button type="button" class="pro-setting-row" id="pro-music-row">
+        <span class="pro-setting-left">${icon('music', 19)} <span>Music</span></span>
+        <span class="pro-status-pill ${musicOn ? 'on' : ''}">${musicOn ? 'On' : 'Off'}</span>
+      </button>
+      <button type="button" class="pro-setting-row" id="pro-sfx-row">
+        <span class="pro-setting-left">${icon('volumeOn', 19)} <span>Sound Effects</span></span>
+        <span class="pro-status-pill ${sfxOn ? 'on' : ''}">${sfxOn ? 'On' : 'Off'}</span>
+      </button>
+      <button type="button" class="pro-setting-row" id="set-haptics-toggle">
+        <span class="pro-setting-left">${icon('haptics', 19)} <span>Haptics</span></span>
+        <span class="pro-status-pill ${hapticsOn ? 'on' : ''}">${hapticsOn ? 'On' : 'Off'}</span>
+      </button>
+      <button type="button" class="pro-setting-row" id="set-motion-toggle">
+        <span class="pro-setting-left">${icon('bolt', 19)} <span>Reduced Motion</span></span>
+        <span class="pro-status-pill ${motionOn ? 'on' : ''}">${motionOn ? 'On' : 'Off'}</span>
+      </button>
+    </div>
+
     <div>
-      <div class="sheet-section-title">${escapeHtml(t('language_sec'))}</div>
+      <div class="sheet-section-title">Soundtrack &amp; Mixer</div>
+      <div class="seg-group" style="margin-bottom:10px;">
+        ${BGM_TRACKS.map((tr) => `<button type="button" class="seg-btn ${(st.musicTrack || 'royal_groove') === tr.id ? 'active' : ''}" data-select-track="${tr.id}">${escapeHtml(tr.name)}</button>`).join('')}
+      </div>
+      <div class="setting-row"><div><div style="font-weight:800;font-size:0.84rem;">SFX Volume (${Math.round(st.sfxVolume * 100)}%)</div></div><input type="range" id="set-sfx-range" min="0" max="100" value="${Math.round(st.sfxVolume * 100)}" style="width:130px;" /></div>
+      <div class="setting-row"><div><div style="font-weight:800;font-size:0.84rem;">Music Volume (${Math.round(st.musicVolume * 100)}%)</div></div><input type="range" id="set-music-range" min="0" max="100" value="${Math.round(st.musicVolume * 100)}" style="width:130px;" /></div>
+    </div>
+
+    <div>
+      <div class="sheet-section-title" style="display:flex;align-items:center;gap:6px;">${icon('sun', 15)} ${escapeHtml(t('themes_sec'))} · ${escapeHtml(activeTheme?.name || '')}</div>
+      <div class="theme-grid">
+        ${themeEngine
+          .getThemes()
+          .map(
+            (th) => `<button type="button" class="theme-card ${st.themeId === th.id ? 'active' : ''}" data-select-theme="${th.id}">
+              <div class="swatch-row">${th.swatches.map((hex) => `<span class="swatch-dot" style="background:${hex};"></span>`).join('')}</div>
+              <div style="font-weight:900;font-size:0.84rem;">${escapeHtml(th.name)}</div>
+              <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:2px;">${escapeHtml(th.tagline)}</div>
+            </button>`
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div>
+      <div class="sheet-section-title" style="display:flex;align-items:center;gap:6px;">${icon('globe', 15)} ${escapeHtml(t('language_sec'))}</div>
       <div class="lang-grid">
         ${LANGUAGES.map(
           (lg) => `<button type="button" class="lang-card ${activeLang.id === lg.id ? 'active' : ''}" data-select-lang="${lg.id}">
@@ -1763,45 +2434,18 @@ function openSettingsModal() {
           <button type="button" class="btn btn-primary btn-sm" id="update-packs-btn">
             ${icon('download', 14)} ${escapeHtml(vStats.expansionEnabled ? t('packs_updated') : t('update_packs'))}
           </button>
-          <button type="button" class="btn btn-secondary btn-sm" id="open-rulebook-btn">
-            ${icon('book', 14)} ${escapeHtml(t('open_rules'))}
-          </button>
         </div>
       </div>
     </div>
 
-    <div>
-      <div class="sheet-section-title">${escapeHtml(t('themes_sec'))}</div>
-      <div class="theme-grid">
-        ${themeEngine
-          .getThemes()
-          .map(
-            (t) => `<button type="button" class="theme-card ${st.themeId === t.id ? 'active' : ''}" data-select-theme="${t.id}">
-              <div class="swatch-row">${t.swatches.map((hex) => `<span class="swatch-dot" style="background:${hex};"></span>`).join('')}</div>
-              <div style="font-weight:900;font-size:0.84rem;">${escapeHtml(t.name)}</div>
-              <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:2px;">${escapeHtml(t.tagline)}</div>
-            </button>`
-          )
-          .join('')}
-      </div>
+    <div class="pro-setting-stack">
+      <button type="button" class="pro-action-row" id="pro-share-app-btn">
+        <span class="pro-setting-left">${icon('share', 18)} <span>Share Quadra Arena</span></span>
+      </button>
     </div>
 
     <div>
-      <div class="sheet-section-title">Arena Music & Audio</div>
-      <div style="margin-bottom:10px;">
-        <div style="font-weight:800;font-size:0.82rem;margin-bottom:6px;color:var(--text-secondary);">Background Track</div>
-        <div class="seg-group">
-          ${BGM_TRACKS.map((tr) => `<button type="button" class="seg-btn ${(st.musicTrack || 'royal_groove') === tr.id ? 'active' : ''}" data-select-track="${tr.id}">${escapeHtml(tr.name)}</button>`).join('')}
-        </div>
-      </div>
-      <div class="setting-row"><div><div style="font-weight:800;font-size:0.86rem;">Master Mute</div></div><button type="button" class="toggle-switch ${st.masterMuted ? 'on' : ''}" id="set-mute-toggle"></button></div>
-      <div class="setting-row"><div><div style="font-weight:800;font-size:0.86rem;">SFX Volume (${Math.round(st.sfxVolume * 100)}%)</div></div><input type="range" id="set-sfx-range" min="0" max="100" value="${Math.round(st.sfxVolume * 100)}" style="width:130px;" /></div>
-      <div class="setting-row"><div><div style="font-weight:800;font-size:0.86rem;">Ambient Music (${Math.round(st.musicVolume * 100)}%)</div></div><input type="range" id="set-music-range" min="0" max="100" value="${Math.round(st.musicVolume * 100)}" style="width:130px;" /></div>
-      <div class="setting-row"><div><div style="font-weight:800;font-size:0.86rem;">Reduced Motion</div></div><button type="button" class="toggle-switch ${st.reducedMotion ? 'on' : ''}" id="set-motion-toggle"></button></div>
-    </div>
-
-    <div>
-      <div class="sheet-section-title">Data & Privacy</div>
+      <div class="sheet-section-title">Data &amp; Privacy</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button type="button" class="btn btn-secondary btn-sm" id="export-data-btn">${icon('download', 14)} Export JSON</button>
         <button type="button" class="btn btn-danger btn-sm" id="delete-data-btn">${icon('trash', 14)} Reset Data</button>
@@ -1814,6 +2458,95 @@ function openSettingsModal() {
 
   const sheetBody = $('sheet-body');
   if (!sheetBody) return;
+
+  $('open-rulebook-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    openRuleBookModal();
+  });
+
+  $('open-stats-shortcut-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    closeModal();
+    navigate('trophies');
+  });
+
+  $('pro-music-row')?.addEventListener('click', async () => {
+    const cur = profileManager.settings;
+    const isCurrentlyOn = !cur.masterMuted && (cur.musicVolume ?? 0.3) > 0;
+    if (isCurrentlyOn) {
+      await profileManager.updateSettings({ musicVolume: 0 });
+    } else {
+      soundManager.unlock();
+      await profileManager.updateSettings({ masterMuted: false, musicVolume: cur.musicVolume > 0 ? cur.musicVolume : 0.32 });
+    }
+    soundManager.configure(profileManager.settings);
+    if (!isCurrentlyOn) soundManager.playClick();
+    renderChrome();
+    openSettingsModal();
+  });
+
+  $('pro-sfx-row')?.addEventListener('click', async () => {
+    const cur = profileManager.settings;
+    const isCurrentlyOn = !cur.masterMuted && (cur.sfxVolume ?? 0.8) > 0;
+    if (isCurrentlyOn) {
+      await profileManager.updateSettings({ sfxVolume: 0 });
+    } else {
+      soundManager.unlock();
+      await profileManager.updateSettings({ masterMuted: false, sfxVolume: cur.sfxVolume > 0 ? cur.sfxVolume : 0.8 });
+    }
+    soundManager.configure(profileManager.settings);
+    if (!isCurrentlyOn) soundManager.playClick();
+    renderChrome();
+    openSettingsModal();
+  });
+
+  $('set-haptics-toggle')?.addEventListener('click', async () => {
+    const next = profileManager.settings.hapticsEnabled === false;
+    await profileManager.updateSettings({ hapticsEnabled: next });
+    fx.hapticsEnabled = next;
+    if (next) fx.haptic(18);
+    openSettingsModal();
+  });
+
+  $('set-motion-toggle')?.addEventListener('click', async () => {
+    const next = !profileManager.settings.reducedMotion;
+    await profileManager.updateSettings({ reducedMotion: next });
+    document.body.classList.toggle('reduced-motion', next);
+    openSettingsModal();
+  });
+
+  sheetBody.querySelectorAll('[data-select-track]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.unlock();
+      soundManager.playClick();
+      const mv = profileManager.settings.musicVolume > 0 ? profileManager.settings.musicVolume : 0.32;
+      await profileManager.updateSettings({ musicTrack: b.dataset.selectTrack, masterMuted: false, musicVolume: mv });
+      soundManager.configure(profileManager.settings);
+      renderChrome();
+      openSettingsModal();
+    })
+  );
+
+  $('set-sfx-range')?.addEventListener('input', async (e) => {
+    await profileManager.updateSettings({ sfxVolume: Number(e.target.value) / 100, masterMuted: false });
+    soundManager.configure(profileManager.settings);
+    renderChrome();
+  });
+
+  $('set-music-range')?.addEventListener('input', async (e) => {
+    await profileManager.updateSettings({ musicVolume: Number(e.target.value) / 100, masterMuted: false });
+    soundManager.configure(profileManager.settings);
+    renderChrome();
+  });
+
+  sheetBody.querySelectorAll('[data-select-theme]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      soundManager.playClick();
+      themeEngine.applyTheme(b.dataset.selectTheme);
+      await profileManager.updateSettings({ themeId: b.dataset.selectTheme });
+      openSettingsModal();
+    })
+  );
 
   sheetBody.querySelectorAll('[data-select-lang]').forEach((b) =>
     b.addEventListener('click', async () => {
@@ -1848,51 +2581,20 @@ function openSettingsModal() {
     showToast('Math & Vocabs Updated!', 'Fresh vocabulary & Math Boosters are now mixed into the arena.');
   });
 
-  $('open-rulebook-btn')?.addEventListener('click', () => {
+  $('pro-share-app-btn')?.addEventListener('click', async () => {
     soundManager.playClick();
-    openRuleBookModal();
-  });
-
-  sheetBody.querySelectorAll('[data-select-theme]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      soundManager.playClick();
-      themeEngine.applyTheme(b.dataset.selectTheme);
-      await profileManager.updateSettings({ themeId: b.dataset.selectTheme });
-      openSettingsModal();
-    })
-  );
-
-  sheetBody.querySelectorAll('[data-select-track]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      soundManager.unlock();
-      soundManager.playClick();
-      await profileManager.updateSettings({ musicTrack: b.dataset.selectTrack, masterMuted: false });
-      soundManager.configure(profileManager.settings);
-      openSettingsModal();
-    })
-  );
-
-  $('set-mute-toggle')?.addEventListener('click', async () => {
-    await profileManager.updateSettings({ masterMuted: !profileManager.settings.masterMuted });
-    soundManager.configure(profileManager.settings);
-    openSettingsModal();
-  });
-
-  $('set-sfx-range')?.addEventListener('input', async (e) => {
-    await profileManager.updateSettings({ sfxVolume: Number(e.target.value) / 100 });
-    soundManager.configure(profileManager.settings);
-  });
-
-  $('set-music-range')?.addEventListener('input', async (e) => {
-    await profileManager.updateSettings({ musicVolume: Number(e.target.value) / 100 });
-    soundManager.configure(profileManager.settings);
-  });
-
-  $('set-motion-toggle')?.addEventListener('click', async () => {
-    const next = !profileManager.settings.reducedMotion;
-    await profileManager.updateSettings({ reducedMotion: next });
-    document.body.classList.toggle('reduced-motion', next);
-    openSettingsModal();
+    const shareUrl = 'https://eternity-009.github.io/Quadra-Arena/';
+    const shareText = `Play Quadra Arena with me — Tic-Tac-Toe, Dot Dash, Math Blitz & Lexi Duel! ${shareUrl}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: 'Quadra Arena', text: shareText, url: shareUrl });
+        return;
+      }
+    } catch {
+      // Fall back to clipboard
+    }
+    copyTextSafe(shareUrl);
+    showToast('Link Copied!', 'Share Quadra Arena with your friends.');
   });
 
   $('export-data-btn')?.addEventListener('click', () => {
@@ -1937,8 +2639,121 @@ function openFirebaseConfigModal() {
  * RENDER & EVENT BINDING
  * ============================================================================ */
 
+let _lastArenaBgKey = '';
+
+function updateArenaBackdrop() {
+  const el = document.querySelector('.arena-backdrop');
+  if (!el) return;
+  const key = (appState.view === 'setup' || appState.view === 'play')
+    ? appState.selectedGame
+    : appState.view;
+  if (_lastArenaBgKey === key) return;
+  _lastArenaBgKey = key;
+  document.body.dataset.arenaMode = key;
+
+  let svg = '';
+  if (key === GAME_MODES.TIC_TAC_TOE) {
+    // Cohesive Royal Indigo + Electric Sapphire & Soft Violet Blueprint
+    svg = `<svg class="royal-bg-svg" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <linearGradient id="bg-ttt-g1" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#818cf8" stop-opacity="0.34"/>
+          <stop offset="100%" stop-color="#c084fc" stop-opacity="0.24"/>
+        </linearGradient>
+      </defs>
+      <g transform="rotate(-10 200 400)" stroke="url(#bg-ttt-g1)" stroke-width="1.5" fill="none">
+        <line x1="142" y1="100" x2="142" y2="700"/>
+        <line x1="258" y1="100" x2="258" y2="700"/>
+        <line x1="30" y1="305" x2="370" y2="305"/>
+        <line x1="30" y1="495" x2="370" y2="495"/>
+      </g>
+      <g stroke="#38bdf8" stroke-opacity="0.26" stroke-width="2.6" stroke-linecap="round" fill="none">
+        <path d="M44 138 L72 166 M72 138 L44 166"/>
+        <path d="M312 612 L346 646 M346 612 L312 646"/>
+      </g>
+      <g stroke="#a78bfa" stroke-opacity="0.26" stroke-width="2.6" fill="none">
+        <circle cx="332" cy="176" r="18"/>
+        <circle cx="68" cy="638" r="22"/>
+      </g>
+      <circle cx="200" cy="400" r="165" stroke="#818cf8" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="4 10" fill="none"/>
+    </svg>`;
+  } else if (key === GAME_MODES.DOT_DASH) {
+    // Cohesive Deep Navy + Ice-Cyan & Royal Violet Constellation Matrix
+    svg = `<svg class="royal-bg-svg" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.5" fill="none">
+        <polyline points="24,120 96,120 96,192"/>
+        <polyline points="376,160 304,160 304,232 232,232"/>
+        <polyline points="24,650 96,650 96,578 168,578"/>
+        <polyline points="376,690 304,690 304,618"/>
+      </g>
+      <g stroke="#a78bfa" stroke-opacity="0.24" stroke-width="1.6" fill="none">
+        <polyline points="304,160 376,88"/>
+        <polyline points="96,650 24,722"/>
+      </g>
+      <g fill="#38bdf8" fill-opacity="0.34">
+        <circle cx="96" cy="120" r="3.5"/><circle cx="96" cy="192" r="3.5"/><circle cx="168" cy="120" r="2.2"/>
+        <circle cx="304" cy="160" r="3.5"/><circle cx="304" cy="232" r="3.5"/><circle cx="232" cy="232" r="3.5"/>
+        <circle cx="96" cy="650" r="3.5"/><circle cx="96" cy="578" r="3.5"/><circle cx="168" cy="578" r="3.5"/>
+        <circle cx="304" cy="690" r="3.5"/><circle cx="304" cy="618" r="3.5"/><circle cx="232" cy="690" r="2.2"/>
+      </g>
+    </svg>`;
+  } else if (key === GAME_MODES.MATH_BLITZ) {
+    // Cohesive Royal Sapphire + Crisp Ice-Cyan & Silver-Violet Scholar Blueprint
+    svg = `<svg class="royal-bg-svg" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <pattern id="bg-math-grid" width="36" height="36" patternUnits="userSpaceOnUse">
+          <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#38bdf8" stroke-opacity="0.09" stroke-width="1"/>
+        </pattern>
+      </defs>
+      <rect width="400" height="800" fill="url(#bg-math-grid)"/>
+      <g fill="#7dd3fc" fill-opacity="0.22" font-family="Georgia, serif" font-weight="700">
+        <text x="34" y="155" font-size="38">π</text>
+        <text x="322" y="185" font-size="34">∑</text>
+        <text x="38" y="645" font-size="32">√x</text>
+        <text x="310" y="670" font-size="38">∞</text>
+        <text x="266" y="128" font-size="16" fill="#c4b5fd" fill-opacity="0.24">a² + b² = c²</text>
+      </g>
+      <polygon points="200,88 228,136 172,136" fill="none" stroke="#818cf8" stroke-opacity="0.18" stroke-width="1.2"/>
+      <circle cx="200" cy="690" r="56" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="1.2" stroke-dasharray="3 7"/>
+    </svg>`;
+  } else if (key === GAME_MODES.LEXI_DUEL) {
+    // Cohesive Royal Plum-Indigo + Champagne-Gold & Lavender Library Filigree
+    svg = `<svg class="royal-bg-svg" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <path d="M36 760 L36 160 Q200 40 364 160 L364 760" fill="none" stroke="#c084fc" stroke-opacity="0.18" stroke-width="1.5"/>
+      <path d="M52 760 L52 172 Q200 66 348 172 L348 760" fill="none" stroke="#fbbf24" stroke-opacity="0.14" stroke-width="1"/>
+      <g fill="#fde68a" fill-opacity="0.22" font-family="Georgia, serif" font-weight="700">
+        <text x="46" y="160" font-size="36" transform="rotate(-12 46 160)">A</text>
+        <text x="322" y="180" font-size="34" transform="rotate(10 322 180)">Ω</text>
+        <text x="54" y="660" font-size="32" transform="rotate(8 54 660)">Q</text>
+        <text x="318" y="655" font-size="36" transform="rotate(-10 318 655)">Z</text>
+      </g>
+      <circle cx="200" cy="700" r="110" fill="none" stroke="#a78bfa" stroke-opacity="0.14" stroke-width="1" stroke-dasharray="5 9"/>
+    </svg>`;
+  } else {
+    // Cohesive Royal Midnight-Indigo + Soft Amethyst & Champagne Gold Cathedral
+    svg = `<svg class="royal-bg-svg" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g stroke="#fbbf24" stroke-opacity="0.18" stroke-width="1.4" fill="none">
+        <path d="M168 96 L180 70 L200 86 L220 70 L232 96 Z"/>
+        <line x1="166" y1="103" x2="234" y2="103"/>
+        <path d="M128 112 Q200 132 272 112" stroke-opacity="0.12"/>
+      </g>
+      <g stroke="#818cf8" stroke-opacity="0.14" stroke-width="1" fill="none">
+        <polygon points="200,190 360,400 200,610 40,400"/>
+        <circle cx="200" cy="400" r="185" stroke-dasharray="3 9"/>
+      </g>
+      <g fill="#fbbf24" fill-opacity="0.25">
+        <circle cx="62" cy="140" r="2"/><circle cx="338" cy="155" r="2.2"/>
+        <circle cx="48" cy="520" r="1.8"/><circle cx="352" cy="560" r="2"/>
+        <circle cx="200" cy="720" r="2.4"/>
+      </g>
+    </svg>`;
+  }
+  el.innerHTML = svg;
+}
+
 function render() {
   document.body.classList.toggle('in-match', appState.view === 'play');
+  updateArenaBackdrop();
   const main = $('main-content');
   if (!main) return;
   if (appState.view === 'home') main.innerHTML = renderHome();
@@ -1955,7 +2770,7 @@ function bindViewEvents() {
 
   main.querySelectorAll('[data-launch-game]').forEach((el) =>
     el.addEventListener('click', () => {
-      soundManager.playClick();
+      soundManager.playGameSelect();
       appState.selectedGame = el.dataset.launchGame;
       appState.matchConfig.p1Mascot = profileManager.profile.mascotId;
       appState.view = 'setup';
@@ -2003,11 +2818,19 @@ function bindViewEvents() {
 
   $('exit-match-btn')?.addEventListener('click', () => {
     if (appState.online.active) {
-      appState.online.active = false;
-      navigate('online');
+      if (appState.activeGame && appState.activeGame.winner === null) {
+        openLeaveOnlineMatchConfirm();
+      } else {
+        appState.online.active = false;
+        navigate('online');
+      }
     } else {
       navigate('home');
     }
+  });
+  $('match-rules-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    openRuleBookModal();
   });
   $('match-audio-btn')?.addEventListener('click', async () => {
     await profileManager.updateSettings({ masterMuted: !profileManager.settings.masterMuted });
@@ -2015,7 +2838,7 @@ function bindViewEvents() {
     if (!profileManager.settings.masterMuted) soundManager.unlock();
     render();
   });
-  $('restart-match-btn')?.addEventListener('click', () => { soundManager.playClick(); startMatch(appState.selectedGame); });
+  $('restart-match-btn')?.addEventListener('click', () => { if (appState.online.active) return; soundManager.playClick(); startMatch(appState.selectedGame); });
   main.querySelectorAll('[data-bt-cell]').forEach((c) => c.addEventListener('click', () => handleBeastTacCell(Number(c.dataset.btCell))));
   main.querySelectorAll('[data-ut-b]').forEach((c) => c.addEventListener('click', () => handleUltimateCell(Number(c.dataset.utB), Number(c.dataset.utC))));
   main.querySelectorAll('[data-dd-type]').forEach((l) => l.addEventListener('click', () => handleDotDashEdge(l.dataset.ddType, Number(l.dataset.ddR), Number(l.dataset.ddC))));
@@ -2024,15 +2847,59 @@ function bindViewEvents() {
   main.querySelectorAll('[data-math-back]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.activeGame.backspaceDigit(Number(b.dataset.mathBack)); render(); }));
   main.querySelectorAll('[data-math-clear]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.activeGame.clearDigits(Number(b.dataset.mathClear)); render(); }));
   main.querySelectorAll('[data-lexi-opt]').forEach((b) => b.addEventListener('click', () => handleLexiChoice(Number(b.dataset.player), b.dataset.lexiOpt)));
-  main.querySelectorAll('[data-math-next]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); advanceMathRoundNow(); }));
-  main.querySelectorAll('[data-lexi-next]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); advanceLexiRoundNow(); }));
+  main.querySelectorAll('[data-math-next]').forEach((b) => b.addEventListener('click', () => { if (appState.online.active) return; soundManager.playClick(); advanceMathRoundNow(); }));
+  main.querySelectorAll('[data-lexi-next]').forEach((b) => b.addEventListener('click', () => { if (appState.online.active) return; soundManager.playClick(); advanceLexiRoundNow(); }));
 
-  main.querySelectorAll('[data-online-tab]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.onlineTab = b.dataset.onlineTab; render(); }));
+  main.querySelectorAll('[data-online-tab]').forEach((b) => b.addEventListener('click', async () => {
+    soundManager.playClick();
+    appState.onlineTab = b.dataset.onlineTab;
+    if (appState.onlineTab === 'leaderboard' && !appState.leaderboardLoading) {
+      appState.leaderboardLoading = true;
+      render();
+      try {
+        const res = await onlineService.fetchVerifiedLeaderboard('global');
+        appState.leaderboardEntries = res?.ok && Array.isArray(res.entries) ? res.entries : [];
+      } catch {
+        appState.leaderboardEntries = [];
+      } finally {
+        appState.leaderboardLoading = false;
+        render();
+      }
+      return;
+    }
+    render();
+  }));
   $('open-firebase-config-btn')?.addEventListener('click', openFirebaseConfigModal);
   $('copy-room-code-btn')?.addEventListener('click', () => {
     if (onlineService.currentRoomCode) {
       copyTextSafe(onlineService.currentRoomCode);
       showToast('Room Code Copied', `Share ${onlineService.currentRoomCode} with your friend!`);
+    }
+  });
+  $('share-room-invite-btn')?.addEventListener('click', async () => {
+    const code = onlineService.currentRoomCode;
+    if (!code) return;
+    soundManager.playClick();
+    const shareUrl = `https://eternity-009.github.io/Quadra-Arena/?room=${code}`;
+    const shareText = `Join my Quadra Arena live match! Room Code: ${code}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'Quadra Arena Match Invite', text: shareText, url: shareUrl });
+        return;
+      } catch {}
+    }
+    copyTextSafe(`${shareText}\n${shareUrl}`);
+    showToast('Invite Link Copied!', 'Paste in WhatsApp or chat to invite your friend.');
+  });
+  $('claim-timeout-win-btn')?.addEventListener('click', async () => {
+    const code = onlineService.currentRoomCode;
+    const pres = getOpponentPresence(appState.online.room);
+    if (!code || !pres?.canClaimTimeout) return;
+    soundManager.playClick();
+    await onlineService.claimDisconnectForfeit(code, pres.oppRole);
+    if (appState.activeGame && appState.activeGame.winner === null) {
+      appState.activeGame.winner = appState.online.myPlayerIdx;
+      finalizeMatch({ forfeitWin: true });
     }
   });
   $('online-game-select')?.addEventListener('change', (e) => {
@@ -2043,9 +2910,32 @@ function bindViewEvents() {
   $('online-dd-grid')?.addEventListener('change', (e) => { appState.online.createDotDash = e.target.value; });
   $('online-quiz-diff')?.addEventListener('change', (e) => { appState.online.createDifficulty = e.target.value; });
 
+  bindHandshakeButtons(main);
+  $('reconnect-session-btn')?.addEventListener('click', async (e) => {
+    soundManager.playClick();
+    const code = e.currentTarget.dataset.code;
+    const res = await onlineService.joinRoom({ code, guestProfile: profileManager.profile });
+    if (res.ok) {
+      appState.online.room = res.room;
+      appState.online.role = res.role;
+      appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
+      appState.online.matchSeq = 0;
+      subscribeToActiveRoom(res.code);
+      showToast('Reconnected!', `Back inside room ${res.code}`);
+    } else {
+      onlineService.clearSessionRoom();
+      showToast('Session Ended', 'That room has expired — start a fresh room!');
+    }
+    render();
+  });
+  $('dismiss-session-btn')?.addEventListener('click', () => {
+    soundManager.playClick();
+    onlineService.clearSessionRoom();
+    render();
+  });
   $('leave-room-btn')?.addEventListener('click', () => {
     soundManager.playClick();
-    exitOnlineRoom();
+    exitOnlineRoom(false);
     showToast('Left Room', 'Back to Online Arena.');
     render();
   });
@@ -2151,6 +3041,7 @@ async function initApp() {
   setMathExpansion(Boolean(st.expansionUnlocked));
   themeEngine.applyTheme(st.themeId);
   soundManager.configure(st);
+  fx.hapticsEnabled = st.hapticsEnabled !== false;
   document.body.classList.toggle('reduced-motion', Boolean(st.reducedMotion));
 
   // Ensure saved mascot exists in 56-character registry
@@ -2161,7 +3052,7 @@ async function initApp() {
   appState.matchConfig.dotDashRows = st.dotDashRows || 6;
   appState.matchConfig.dotDashCols = st.dotDashCols || 4;
 
-  $('top-profile-btn')?.addEventListener('click', () => { soundManager.playClick(); openProfileModal(); });
+  $('top-profile-btn')?.addEventListener('click', () => { soundManager.playPop(); openProfileModal(); });
   $('top-lang-btn')?.addEventListener('click', async () => {
     soundManager.playClick();
     const lg = cycleLanguage();
@@ -2171,7 +3062,19 @@ async function initApp() {
     showToast(lg.native, lg.name, 1800);
   });
   $('top-streak-chip')?.addEventListener('click', () => navigate('trophies'));
-  $('top-settings-btn')?.addEventListener('click', () => { soundManager.playClick(); openSettingsModal(); });
+  $('top-audio-btn')?.addEventListener('click', async () => {
+    const nextMuted = !profileManager.settings.masterMuted;
+    await profileManager.updateSettings({ masterMuted: nextMuted });
+    soundManager.configure(profileManager.settings);
+    if (!nextMuted) {
+      soundManager.unlock();
+      soundManager.playClick();
+    }
+    renderChrome();
+    if (appState.view === 'play') render();
+    showToast(nextMuted ? 'Sound Off' : 'Sound On', nextMuted ? 'All music & SFX muted.' : 'Arena audio active.', 1400);
+  });
+  $('top-settings-btn')?.addEventListener('click', () => { soundManager.playPop(); openSettingsModal(); });
 
   renderChrome();
   render();

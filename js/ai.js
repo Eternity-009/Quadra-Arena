@@ -79,7 +79,98 @@ function minimax3x3(board, depth, isMax, aiPlayer, humanPlayer, alpha, beta) {
   }
 }
 
-export function chooseBeastTacMove(board, aiPlayer = 1, difficulty = 'medium') {
+function applyInfinityMoveSim(board, queues, idx, player) {
+  const nb = board.slice();
+  const nq = [queues[0].slice(), queues[1].slice()];
+  if (nq[player].length >= 3) {
+    const oldest = nq[player].shift();
+    if (nb[oldest] === player) nb[oldest] = null;
+  }
+  nb[idx] = player;
+  nq[player].push(idx);
+  return { board: nb, queues: nq };
+}
+
+function findImmediateMoveInfinity(board, queues, player) {
+  for (let i = 0; i < 9; i++) {
+    if (board[i] === null) {
+      const next = applyInfinityMoveSim(board, queues, i, player);
+      if (evaluate3x3(next.board).winner === player) return i;
+    }
+  }
+  return -1;
+}
+
+function minimaxInfinity(board, queues, depth, maxDepth, isMax, aiPlayer, humanPlayer, alpha, beta) {
+  const res = evaluate3x3(board);
+  if (res.winner === aiPlayer) return 20 - depth;
+  if (res.winner === humanPlayer) return depth - 20;
+  if (depth >= maxDepth) {
+    // Heuristic: center control + 2-in-a-row threats (excluding marks about to vanish)
+    let score = 0;
+    if (board[4] === aiPlayer) score += 2;
+    else if (board[4] === humanPlayer) score -= 2;
+    return score;
+  }
+  if (isMax) {
+    let best = -Infinity;
+    for (let i = 0; i < 9; i++) {
+      if (board[i] === null) {
+        const next = applyInfinityMoveSim(board, queues, i, aiPlayer);
+        const val = minimaxInfinity(next.board, next.queues, depth + 1, maxDepth, false, aiPlayer, humanPlayer, alpha, beta);
+        if (val > best) best = val;
+        if (best > alpha) alpha = best;
+        if (beta <= alpha) break;
+      }
+    }
+    return best;
+  } else {
+    let best = Infinity;
+    for (let i = 0; i < 9; i++) {
+      if (board[i] === null) {
+        const next = applyInfinityMoveSim(board, queues, i, humanPlayer);
+        const val = minimaxInfinity(next.board, next.queues, depth + 1, maxDepth, true, aiPlayer, humanPlayer, alpha, beta);
+        if (val < best) best = val;
+        if (best < beta) beta = best;
+        if (beta <= alpha) break;
+      }
+    }
+    return best;
+  }
+}
+
+export function chooseBeastTacMove(board, aiPlayer = 1, difficulty = 'medium', options = {}) {
+  const isInfinity = options?.mode === 'infinity' && Array.isArray(options?.queues);
+  if (isInfinity) {
+    const queues = [options.queues[0].slice(), options.queues[1].slice()];
+    const avail = [];
+    for (let i = 0; i < 9; i++) if (board[i] === null) avail.push(i);
+    if (avail.length === 0) return -1;
+    const humanPlayer = aiPlayer === 1 ? 0 : 1;
+    if (difficulty === 'easy') {
+      const winM = findImmediateMoveInfinity(board, queues, aiPlayer);
+      if (winM !== -1 && Math.random() < 0.25) return winM;
+      return avail[Math.floor(Math.random() * avail.length)];
+    }
+    const winM = findImmediateMoveInfinity(board, queues, aiPlayer);
+    if (winM !== -1) return winM;
+    const blkM = findImmediateMoveInfinity(board, queues, humanPlayer);
+    if (blkM !== -1 && (difficulty === 'hard' || Math.random() < 0.85)) return blkM;
+    if (difficulty === 'medium' && Math.random() < 0.25) {
+      return avail[Math.floor(Math.random() * avail.length)];
+    }
+    let bestScore = -Infinity;
+    let bestMoves = [];
+    const maxDepth = difficulty === 'hard' ? 6 : 4;
+    for (const idx of avail) {
+      const next = applyInfinityMoveSim(board, queues, idx, aiPlayer);
+      const val = minimaxInfinity(next.board, next.queues, 1, maxDepth, false, aiPlayer, humanPlayer, -Infinity, Infinity);
+      if (val > bestScore) { bestScore = val; bestMoves = [idx]; }
+      else if (val === bestScore) bestMoves.push(idx);
+    }
+    return bestMoves[Math.floor(Math.random() * bestMoves.length)];
+  }
+
   const available = [];
   for (let i = 0; i < 9; i++) {
     if (board[i] === null) available.push(i);

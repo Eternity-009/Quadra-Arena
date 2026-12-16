@@ -34,6 +34,10 @@ const ICON_PATHS = {
   check: '<path d="M20 6 9 17l-5-5"/>',
   backspace: '<path d="M21 6H9l-6 6 6 6h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2Z"/><path d="m12 10 4 4M16 10l-4 4"/>',
   compass: '<circle cx="12" cy="12" r="9"/><polygon points="16.2 7.8 14.1 14.1 7.8 16.2 9.9 9.9 16.2 7.8"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  haptics: '<path d="M2 12h3l2-6 4 12 3-8 2 2h6"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  stats: '<path d="M18 20V10M12 20V4M6 20v-6"/>',
 };
 
 export function icon(name, size = 18, className = '') {
