@@ -140,8 +140,9 @@ class StorageEngine {
     this.memoryFallback.clear();
     try {
       if (this._canUseLocalStorage()) {
+        const EXTRA_KEYS = ['quadra_math_adaptive_v1', 'quadra_lexi_adaptive_v1', 'qa_active_online_room'];
         Object.keys(localStorage)
-          .filter((k) => k.startsWith(LS_PREFIX))
+          .filter((k) => k.startsWith(LS_PREFIX) || EXTRA_KEYS.includes(k))
           .forEach((k) => localStorage.removeItem(k));
       }
     } catch {}
