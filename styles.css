@@ -1649,10 +1649,17 @@ body.reduced-motion .victory-stars span {
   animation: none !important;
 }
 
-/* Prevent horizontal overflow on 360px mobile screens */
-html, body, .app-shell, .main-content {
-  max-width: 100vw;
-  overflow-x: hidden;
+/* Prevent horizontal overflow on 360px mobile screens without trapping Android vertical scroll */
+html, body {
+  max-width: 100%;
+  overflow-x: clip;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.app-shell, .main-content {
+  max-width: 100%;
+  overflow-x: clip;
+  overflow-y: visible;
   box-sizing: border-box;
 }
 .glass-card {
