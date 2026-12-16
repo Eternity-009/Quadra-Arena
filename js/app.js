@@ -1142,7 +1142,6 @@ function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false, s
       if (res.captured.length >= 2) soundManager.playCombo();
       else soundManager.playBoxCapture();
       fx.haptic([16, 26, 22]);
-      fx.burst(undefined, undefined, res.player === 0 ? '#38bdf8' : '#f43f5e', 16 + res.captured.length * 4);
       const badgeEl = document.querySelector(`[data-player-badge="${res.player}"]`);
       fx.popText(res.captured.length > 1 ? `+${res.captured.length} CHAIN!` : '+1 BOX!', res.player === 0 ? '#38bdf8' : '#f43f5e', badgeEl);
     } else {
