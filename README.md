@@ -6,7 +6,7 @@
 
 **4-in-1 Offline-First Strategy, Math & English+Hindi Vocabulary Arena**
 
-[**Play Instantly in Browser**](https://eternity-009.github.io/Quadra-Arena/) · [**Download Official Android APK**](https://github.com/Eternity-009/Quadra-Arena/releases/download/v1.0.0/Quadra.Arena.apk) · [**itch.io Page**](https://eternity-009.itch.io/quadra-arena) · [**Privacy Policy**](./privacy.html)
+[**Play Instantly in Browser**](https://eternity-009.github.io/Quadra-Arena/) · [**Download Official Android APK**](https://github.com/Eternity-009/Quadra-Arena/releases/latest/download/Quadra.Arena.apk) · [**itch.io Page**](https://eternity-009.itch.io/quadra-arena) · [**Privacy Policy**](./privacy.html)
 
 </div>
 
