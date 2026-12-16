@@ -52,8 +52,8 @@ html, body {
   font-family: var(--font-sans);
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
-  overscroll-behavior-y: contain;
 }
+html { overscroll-behavior-y: contain; }
 
 body.reduced-motion *, body.reduced-motion *::before, body.reduced-motion *::after {
   animation-duration: 0.01ms !important;
@@ -1650,13 +1650,13 @@ body.reduced-motion .victory-stars span {
 }
 
 /* Prevent horizontal overflow on 360px mobile screens without trapping Android vertical scroll */
-html, body {
+html {
   max-width: 100%;
   overflow-x: clip;
   overflow-y: auto;
   box-sizing: border-box;
 }
-.app-shell, .main-content {
+body, .app-shell, .main-content {
   max-width: 100%;
   overflow-x: clip;
   overflow-y: visible;
@@ -1847,12 +1847,19 @@ html, body {
 }
 
 /* ===== v3.0.0 Mobile Smooth Scroll & Quiz Progress Bar Sync ===== */
-html, body {
+html {
   overflow-x: clip !important;
   overflow-y: auto !important;
   height: auto !important;
-  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
+}
+body {
+  overflow-x: clip !important;
+  overflow-y: visible !important;
+  height: auto !important;
+  overscroll-behavior-y: auto !important;
+  touch-action: pan-y;
 }
 .app-shell {
   overflow-x: clip !important;
