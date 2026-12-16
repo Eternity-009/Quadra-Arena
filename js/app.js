@@ -140,6 +140,18 @@ function showModal(html) {
 function showSheetModal(title, subtitle, bodyHtml) {
   const root = $('modal-root');
   if (!root) return;
+  const existingBody = root.querySelector('.sheet-modal #sheet-body');
+  if (existingBody) {
+    const titleEl = root.querySelector('.sheet-title');
+    const sameSheet = Boolean(titleEl && titleEl.textContent === title);
+    const prevScroll = sameSheet ? existingBody.scrollTop : 0;
+    if (titleEl) titleEl.textContent = title;
+    const subEl = root.querySelector('.sheet-sub');
+    if (subEl) subEl.textContent = subtitle || '';
+    existingBody.innerHTML = bodyHtml;
+    existingBody.scrollTop = prevScroll;
+    return;
+  }
   root.innerHTML = `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-card sheet-modal">
@@ -876,12 +888,12 @@ function renderPlayView() {
     </div>
 
     <div class="match-hud">
-      <div class="player-badge ${isP1Turn ? 'active-p1' : ''}">
+      <div class="player-badge ${isP1Turn ? 'active-p1' : ''}" data-player-badge="0">
         ${renderMascotHTML(cfg.p1Mascot, { size: 30, skinId: isOnline ? 'classic' : p.skinId })}
         <div style="min-width:0;"><div class="player-name">${escapeHtml(p1Label)}</div><div class="player-sub">${escapeHtml(p1Sub)}</div></div>
       </div>
       ${timerHtml}
-      <div class="player-badge right ${isP2Turn ? 'active-p2' : ''}">
+      <div class="player-badge right ${isP2Turn ? 'active-p2' : ''}" data-player-badge="1">
         ${renderMascotHTML(cfg.p2Mascot, { size: 30 })}
         <div style="min-width:0;"><div class="player-name">${escapeHtml(p2Label)}</div><div class="player-sub">${escapeHtml(p2Sub)}</div></div>
       </div>
@@ -1131,7 +1143,8 @@ function handleDotDashEdge(type, r, c, bypassLock = false, fromRemote = false, s
       else soundManager.playBoxCapture();
       fx.haptic([16, 26, 22]);
       fx.burst(undefined, undefined, res.player === 0 ? '#38bdf8' : '#f43f5e', 16 + res.captured.length * 4);
-      fx.popText(res.captured.length > 1 ? `+${res.captured.length} CHAIN!` : '+1 BOX!', res.player === 0 ? '#38bdf8' : '#f43f5e');
+      const badgeEl = document.querySelector(`[data-player-badge="${res.player}"]`);
+      fx.popText(res.captured.length > 1 ? `+${res.captured.length} CHAIN!` : '+1 BOX!', res.player === 0 ? '#38bdf8' : '#f43f5e', badgeEl);
     } else {
       soundManager.playPlace(res.player);
       if (!fromRemote) fx.haptic(10);

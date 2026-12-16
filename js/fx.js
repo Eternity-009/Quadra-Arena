@@ -98,11 +98,20 @@ class ArenaFXEngine {
     this._kickLoop();
   }
 
-  popText(text, color = '#4ade80') {
+  popText(text, color = '#4ade80', anchorEl = null) {
     if (typeof document === 'undefined' || this._isReducedMotion()) return;
     const el = document.createElement('div');
     el.className = 'fx-float-pop';
     el.style.color = color;
+    if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+      const r = anchorEl.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0) {
+        const cx = Math.max(58, Math.min(window.innerWidth - 58, Math.round(r.left + r.width * 0.5)));
+        el.style.left = `${cx}px`;
+        el.style.top = `${Math.round(r.bottom + 6)}px`;
+        el.style.fontSize = '1.02rem';
+      }
+    }
     el.textContent = text;
     document.body.appendChild(el);
     setTimeout(() => el.remove(), 950);
