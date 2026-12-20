@@ -613,7 +613,7 @@ export class OnlineMultiplayerService {
       if (!this._isSocketConnected) await this.ensureConnected();
       const seqNum = Number(matchSeq);
       const roundNum = Number(roundIdx);
-      if (!Number.isInteger(seqNum) || seqNum < 1 || !Number.isInteger(roundNum) || roundNum < 0) {
+      if (!Number.isInteger(seqNum) || seqNum < 1 || !Number.isInteger(roundNum) || roundNum < 0 || (playerIndex !== 0 && playerIndex !== 1)) {
         return { ok: false, won: false, winner: null };
       }
       const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
