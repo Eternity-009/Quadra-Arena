@@ -1,6 +1,6 @@
 {
   "name": "quadra-arena",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "description": "QUADRA ARENA — Next-Generation Offline-First Mini-Game PWA Platform",
   "type": "module",
   "scripts": {
