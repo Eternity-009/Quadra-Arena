@@ -59,6 +59,7 @@ const appState = {
   aiTimeoutId: null,
   quizAdvanceId: null,
   lockRefreshIds: [],
+  playerTapLockUntil: { p1: 0, p2: 0 },
   meaningBanner: null,
   mathReveal: null,
   pendingWinnerFinalize: false,
@@ -178,9 +179,46 @@ function cleanupActiveMatch() {
   if (appState.quizAdvanceId) { clearTimeout(appState.quizAdvanceId); appState.quizAdvanceId = null; }
   appState.lockRefreshIds.forEach((id) => clearTimeout(id));
   appState.lockRefreshIds = [];
+  appState.playerTapLockUntil = { p1: 0, p2: 0 };
   appState.meaningBanner = null;
   appState.mathReveal = null;
   appState.pendingWinnerFinalize = false;
+}
+
+const SPLIT_TAP_COOLDOWN_MS = 110;
+function acquireSplitPlayerLock(playerIdx) {
+  const key = playerIdx === 1 ? 'p2' : 'p1';
+  const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  if (now < appState.playerTapLockUntil[key]) return false;
+  appState.playerTapLockUntil[key] = now + SPLIT_TAP_COOLDOWN_MS;
+  return true;
+}
+
+function clearQuizLockTimers() {
+  appState.lockRefreshIds.forEach((id) => clearTimeout(id));
+  appState.lockRefreshIds = [];
+}
+
+function syncSplitHalfLockUI(playerIdx, isLocked) {
+  const half = document.querySelector(`[data-split-half="${playerIdx}"]`);
+  if (!half) return false;
+  half.classList.toggle('locked-out', Boolean(isLocked));
+  const game = appState.activeGame;
+  const shouldDisable = Boolean(isLocked) || !game || game.winner !== null || Boolean(appState.quizAdvanceId);
+  half.querySelectorAll('[data-math-opt], [data-math-digit], [data-math-back], [data-math-clear], [data-lexi-opt]').forEach((btn) => {
+    btn.disabled = shouldDisable;
+    if (shouldDisable) btn.classList.remove('is-pressed');
+  });
+  return true;
+}
+
+function syncMathNumpadDisplay(playerIdx) {
+  const display = document.querySelector(`[data-numpad-display="${playerIdx}"]`);
+  const game = appState.activeGame;
+  if (!display || !game) return false;
+  const typed = game.typed?.[playerIdx] || '';
+  display.innerHTML = typed ? escapeHtml(typed) : '<span style="opacity:0.35;font-size:0.82rem;">TAP 0–9</span>';
+  return true;
 }
 
 function isCatActive(current, id) {
@@ -373,7 +411,7 @@ function renderSetup() {
   const g = GAME_META[appState.selectedGame];
   const cfg = appState.matchConfig;
   const p = profileManager.profile;
-  const rivalMascot = cfg.p2Mascot === p.mascotId ? getDistinctRivalMascot(p.mascotId) : cfg.p2Mascot;
+  const rivalMascot = cfg.p2Mascot;
 
   return `
     <section class="glass-card setup-card">
@@ -491,10 +529,24 @@ function renderSetup() {
  * VIEW 3: ACTIVE GAMEPLAY ARENA
  * ============================================================================ */
 
-function getDistinctRivalMascot(p1Id) {
-  const idx = MASCOT_LIST.findIndex((m) => m.id === p1Id);
-  const altIdx = idx >= 0 ? (idx + 3) % MASCOT_LIST.length : 1;
-  return MASCOT_LIST[altIdx]?.id || 'shiba_kun';
+function getMatchPlayerMascots() {
+  const isOnline = appState.online.active && Boolean(appState.online.room);
+  const room = appState.online.room;
+  const p1Raw = isOnline
+    ? (room?.players?.host?.mascotId || appState.matchConfig.p1Mascot)
+    : appState.matchConfig.p1Mascot;
+  const p2Raw = isOnline
+    ? (room?.players?.guest?.mascotId || appState.matchConfig.p2Mascot)
+    : appState.matchConfig.p2Mascot;
+  const p1Mascot = getMascot(p1Raw) ? p1Raw : 'sakura_chan';
+  const p2Mascot = getMascot(p2Raw) ? p2Raw : 'shiba_kun';
+  return { p1Mascot, p2Mascot };
+}
+
+function renderTttAvatarWithBadge(mascotId, playerIdx, myIdx, { size = 30, skinId = 'classic' } = {}) {
+  const ownerCls = playerIdx === myIdx ? 'owner-you' : 'owner-opp';
+  const mark = playerIdx === 0 ? 'X' : 'O';
+  return `<span class="ttt-header-avatar-wrap ${ownerCls}">${renderMascotHTML(mascotId, { size, skinId })}<span class="ttt-header-badge ${ownerCls}" aria-hidden="true">${mark}</span></span>`;
 }
 
 function showVsSplash(p1Name, p2Name, p1Mascot, p2Mascot) {
@@ -596,17 +648,12 @@ function startMatch(mode, isOnline = false, { skipSplash = false, firstPlayerIdx
   if (!isOnline) {
     appState.online.active = false;
     appState.matchConfig.p1Mascot = profileManager.profile.mascotId;
-    if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
-      const rivalPool = MASCOT_LIST.filter((m) => m.id !== appState.matchConfig.p1Mascot);
-      appState.matchConfig.p2Mascot = rivalPool[Math.floor(Math.random() * rivalPool.length)].id;
-    }
   }
   appState.selectedGame = mode;
   appState.view = 'play';
   appState.matchStartTime = Date.now();
 
   const cfg = appState.matchConfig;
-  if (!isOnline && cfg.vsAI && cfg.p1Mascot === cfg.p2Mascot) cfg.p2Mascot = getDistinctRivalMascot(cfg.p1Mascot);
 
   const starter = isOnline
     ? (firstPlayerIdx === 1 ? 1 : 0)
@@ -644,9 +691,10 @@ function startMatch(mode, isOnline = false, { skipSplash = false, firstPlayerIdx
   if (!skipSplash) {
     soundManager.playMatchStart();
     const room = appState.online.room;
+    const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
     const p1Name = isOnline ? (room?.players?.host?.displayName || 'Host') : profileManager.profile.displayName;
-    const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(cfg.p2Mascot).name} AI` : 'Player 2');
-    showVsSplash(p1Name, p2Name, cfg.p1Mascot, cfg.p2Mascot);
+    const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(p2Mascot).name} AI` : 'Player 2');
+    showVsSplash(p1Name, p2Name, p1Mascot, p2Mascot);
   }
 
   // If AI gets the first move (fair turn rotation), let AI open cleanly after splash
@@ -745,6 +793,8 @@ function advanceLexiRoundNow() {
     appState.quizAdvanceId = null;
   }
   const game = appState.activeGame;
+  clearQuizLockTimers();
+  appState.playerTapLockUntil = { p1: 0, p2: 0 };
   appState.meaningBanner = null;
   if (appState.pendingWinnerFinalize || (game && game.winner !== null)) {
     appState.pendingWinnerFinalize = false;
@@ -801,13 +851,18 @@ function renderPlayView() {
   const isOnline = appState.online.active && Boolean(appState.online.room);
   const onlineRoom = appState.online.room;
   const isSplitQuiz = mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL;
+  const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
+  const myIdx = isOnline ? appState.online.myPlayerIdx : 0;
+  const p1Skin = myIdx === 0 ? p.skinId : 'classic';
+  const p2Skin = myIdx === 1 ? p.skinId : 'classic';
+  const isTtt = mode === GAME_MODES.TIC_TAC_TOE;
   const p1Label = isOnline
     ? `${onlineRoom?.players?.host?.displayName || 'Host'}${appState.online.myPlayerIdx === 0 ? ' (You)' : ''}`
     : p.displayName;
   const p2Label = isOnline
     ? `${onlineRoom?.players?.guest?.displayName || 'Guest'}${appState.online.myPlayerIdx === 1 ? ' (You)' : ''}`
     : cfg.vsAI
-      ? `${getMascot(cfg.p2Mascot).name} AI`
+      ? `${getMascot(p2Mascot).name} AI`
       : 'Player 2';
   const headerTitle =
     mode === GAME_MODES.TIC_TAC_TOE
@@ -836,8 +891,8 @@ function renderPlayView() {
   const isP1Turn = !isSplitQuiz && game.winner === null && game.currentPlayer === 0;
   const isP2Turn = !isSplitQuiz && game.winner === null && game.currentPlayer === 1;
 
-  let p1Sub = getMascot(cfg.p1Mascot).name;
-  let p2Sub = isOnline ? getMascot(cfg.p2Mascot).name : cfg.vsAI ? `${cfg.difficulty.toUpperCase()} AI` : 'Local Rival';
+  let p1Sub = getMascot(p1Mascot).name;
+  let p2Sub = isOnline ? getMascot(p2Mascot).name : cfg.vsAI ? `${cfg.difficulty.toUpperCase()} AI` : 'Local Rival';
   if (mode === GAME_MODES.DOT_DASH) { p1Sub = `${game.scores[0]} Boxes`; p2Sub = `${game.scores[1]} Boxes`; }
   else if (mode === GAME_MODES.TIC_TAC_TOE && cfg.tttVariant === 'ultimate') {
     const sc = game.getBoardScoreSummary();
@@ -874,13 +929,13 @@ function renderPlayView() {
     </div>
 
     <div class="match-hud">
-      <div class="player-badge ${isP1Turn ? 'active-p1' : ''}" data-player-badge="0">
-        ${renderMascotHTML(cfg.p1Mascot, { size: 30, skinId: isOnline ? 'classic' : p.skinId })}
+      <div class="player-badge ${isP1Turn ? 'active-p1' : ''} ${isTtt ? (myIdx === 0 ? 'ttt-owner-you' : 'ttt-owner-opp') : ''}" data-player-badge="0">
+        ${isTtt ? renderTttAvatarWithBadge(p1Mascot, 0, myIdx, { size: 30, skinId: p1Skin }) : renderMascotHTML(p1Mascot, { size: 30, skinId: p1Skin })}
         <div style="min-width:0;"><div class="player-name">${escapeHtml(p1Label)}</div><div class="player-sub">${escapeHtml(p1Sub)}</div></div>
       </div>
       ${timerHtml}
-      <div class="player-badge right ${isP2Turn ? 'active-p2' : ''}" data-player-badge="1">
-        ${renderMascotHTML(cfg.p2Mascot, { size: 30 })}
+      <div class="player-badge right ${isP2Turn ? 'active-p2' : ''} ${isTtt ? (myIdx === 1 ? 'ttt-owner-you' : 'ttt-owner-opp') : ''}" data-player-badge="1">
+        ${isTtt ? renderTttAvatarWithBadge(p2Mascot, 1, myIdx, { size: 30, skinId: p2Skin }) : renderMascotHTML(p2Mascot, { size: 30, skinId: p2Skin })}
         <div style="min-width:0;"><div class="player-name">${escapeHtml(p2Label)}</div><div class="player-sub">${escapeHtml(p2Sub)}</div></div>
       </div>
     </div>
@@ -951,28 +1006,30 @@ function renderBeastTacBoard() {
   const vanishIdx = game.getNextVanishingIndex(game.currentPlayer);
   const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
   const neonMode = isNeonXOTheme();
-  const p1Color = getMascot(cfg.p1Mascot)?.primary || '#38bdf8';
-  const p2Color = getMascot(cfg.p2Mascot)?.primary || '#ff3b5c';
+  const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
 
   const cells = game.board
     .map((val, idx) => {
       const isMine = val !== null && val === myIdx;
       const isOpp = val !== null && val !== myIdx;
-      const glowColor = val === 0 ? p1Color : val === 1 ? p2Color : '';
+      const ownerCls = isMine ? 'owner-you' : isOpp ? 'owner-opp' : '';
+      const markLabel = val === 0 ? 'X' : val === 1 ? 'O' : '';
       const cls = neonMode
         ? (val === 0 ? 'neon-xo-cell xo-p1' : val === 1 ? 'neon-xo-cell xo-p2' : '')
-        : (isMine ? 'my-glow-cell' : isOpp ? 'opp-clean-cell' : '');
-      const styleAttr = !neonMode && isMine ? ` style="--char-glow:${glowColor};"` : '';
+        : (val !== null ? `ttt-owned ${ownerCls}` : '');
       const isWin = winSet.has(idx) ? 'win-cell' : '';
       const isVanish = vanishIdx === idx ? 'vanishing' : '';
       const isNew = game.lastMove === idx ? 'pop-in' : '';
       const content =
         val === null ? ''
         : neonMode ? renderNeonXOHTML(val, { size: 64, className: isNew })
-        : val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew })
-        : renderMascotHTML(cfg.p2Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew });
+        : val === 0 ? renderMascotHTML(p1Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew })
+        : renderMascotHTML(p2Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew });
+      const badgeHtml = !neonMode && val !== null
+        ? `<span class="ttt-cell-badge ${ownerCls}" aria-hidden="true">${markLabel}</span>`
+        : '';
       const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1) || (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
-      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}"${styleAttr} data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}</button>`;
+      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}</button>`;
     })
     .join('');
 
@@ -1034,8 +1091,7 @@ function renderUltimateTacBoard() {
   const outerWinSet = new Set(game.outerWinLine || []);
   const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
   const neonMode = isNeonXOTheme();
-  const p1Color = getMascot(cfg.p1Mascot)?.primary || '#38bdf8';
-  const p2Color = getMascot(cfg.p2Mascot)?.primary || '#ff3b5c';
+  const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
 
   const miniBoardsHtml = game.boards
     .map((cells, bIdx) => {
@@ -1048,22 +1104,29 @@ function renderUltimateTacBoard() {
           const isLast = game.lastMove && game.lastMove.boardIdx === bIdx && game.lastMove.cellIdx === cIdx;
           const isMine = val !== null && val === myIdx;
           const isOpp = val !== null && val !== myIdx;
-          const glowColor = val === 0 ? p1Color : val === 1 ? p2Color : '';
-          const roleCls = neonMode ? '' : (isMine ? 'my-glow-cell' : isOpp ? 'opp-clean-cell' : '');
-          const styleAttr = !neonMode && isMine ? ` style="--char-glow:${glowColor};"` : '';
+          const ownerCls = isMine ? 'owner-you' : isOpp ? 'owner-opp' : '';
+          const markLabel = val === 0 ? 'X' : val === 1 ? 'O' : '';
+          const roleCls = neonMode ? '' : (val !== null ? `ttt-owned ${ownerCls}` : '');
           const canClick = isTarget && val === null && !(cfg.vsAI && game.currentPlayer === 1) && (!appState.online.active || game.currentPlayer === appState.online.myPlayerIdx);
           const content =
             val === null ? ''
             : neonMode ? renderNeonXOHTML(val, { size: 24 })
-            : val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' })
-            : renderMascotHTML(cfg.p2Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' });
-          return `<button type="button" class="mini-cell ${roleCls} ${isLast ? 'last-move' : ''}"${styleAttr} data-ut-b="${bIdx}" data-ut-c="${cIdx}" ${canClick ? '' : 'disabled'}>${content}</button>`;
+            : val === 0 ? renderMascotHTML(p1Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' })
+            : renderMascotHTML(p2Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' });
+          const badgeHtml = !neonMode && val !== null
+            ? `<span class="ttt-mini-badge ${ownerCls}" aria-hidden="true">${markLabel}</span>`
+            : '';
+          return `<button type="button" class="mini-cell ${roleCls} ${isLast ? 'last-move' : ''}" data-ut-b="${bIdx}" data-ut-c="${cIdx}" ${canClick ? '' : 'disabled'}>${content}${badgeHtml}</button>`;
         })
         .join('');
       let overlay = '';
-      if (bWin === 0) overlay = `<div class="mini-overlay">${neonMode ? renderNeonXOHTML(0, { size: 52 }) : renderMascotHTML(cfg.p1Mascot, { size: 52, skinId: p.skinId })}</div>`;
-      else if (bWin === 1) overlay = `<div class="mini-overlay">${neonMode ? renderNeonXOHTML(1, { size: 52 }) : renderMascotHTML(cfg.p2Mascot, { size: 52 })}</div>`;
-      else if (bWin === 'draw') overlay = `<div class="mini-overlay"><span class="draw-tag">DRAW</span></div>`;
+      if (bWin === 0) {
+        const winOwner = myIdx === 0 ? 'owner-you' : 'owner-opp';
+        overlay = `<div class="mini-overlay ${!neonMode ? winOwner : ''}">${neonMode ? renderNeonXOHTML(0, { size: 52 }) : `${renderMascotHTML(p1Mascot, { size: 52, skinId: myIdx === 0 ? p.skinId : 'classic' })}<span class="ttt-cell-badge ${winOwner}" aria-hidden="true">X</span>`}</div>`;
+      } else if (bWin === 1) {
+        const winOwner = myIdx === 1 ? 'owner-you' : 'owner-opp';
+        overlay = `<div class="mini-overlay ${!neonMode ? winOwner : ''}">${neonMode ? renderNeonXOHTML(1, { size: 52 }) : `${renderMascotHTML(p2Mascot, { size: 52, skinId: myIdx === 1 ? p.skinId : 'classic' })}<span class="ttt-cell-badge ${winOwner}" aria-hidden="true">O</span>`}</div>`;
+      } else if (bWin === 'draw') overlay = `<div class="mini-overlay"><span class="draw-tag">DRAW</span></div>`;
       return `<div class="${boardCls}">${cellsHtml}${overlay}</div>`;
     })
     .join('');
@@ -1220,7 +1283,7 @@ function renderMathControlsForPlayer(playerIdx) {
       .join('');
     return `
       <div class="numpad-readout-row">
-        <div class="numpad-display">${typed ? escapeHtml(typed) : '<span style="opacity:0.35;font-size:0.82rem;">TAP 0–9</span>'}</div>
+        <div class="numpad-display" data-numpad-display="${playerIdx}">${typed ? escapeHtml(typed) : '<span style="opacity:0.35;font-size:0.82rem;">TAP 0–9</span>'}</div>
         <button type="button" class="btn btn-secondary btn-sm" data-math-back="${playerIdx}" ${disabled ? 'disabled' : ''}>${icon('backspace', 16)}</button>
         <button type="button" class="btn btn-secondary btn-sm" data-math-clear="${playerIdx}" ${disabled ? 'disabled' : ''}>C</button>
       </div>
@@ -1261,6 +1324,8 @@ function advanceMathRoundNow() {
   }
   const game = appState.activeGame;
   const shouldFinalize = appState.pendingWinnerFinalize;
+  clearQuizLockTimers();
+  appState.playerTapLockUntil = { p1: 0, p2: 0 };
   appState.mathReveal = null;
   appState.pendingWinnerFinalize = false;
   if (shouldFinalize) return finalizeMatch();
@@ -1289,13 +1354,13 @@ function renderMathBlitzArena() {
   if (cfg.vsAI || appState.online.active) {
     const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
     const body = revealHtml || `${questionCard}${renderMathControlsForPlayer(myIdx)}`;
-    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !revealHtml ? 'locked-out' : ''}">${body}</div></div>`;
+    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !revealHtml ? 'locked-out' : ''}" data-split-half="${myIdx}">${body}</div></div>`;
   }
   const p2Body = revealHtml || `${questionCard}${renderMathControlsForPlayer(1)}`;
   const p1Body = revealHtml || `${questionCard}${renderMathControlsForPlayer(0)}`;
   return `
     <div class="split-arena">
-      <div class="split-half top-half ${game.isPlayerLocked(1) && !revealHtml ? 'locked-out' : ''}">
+      <div class="split-half top-half ${game.isPlayerLocked(1) && !revealHtml ? 'locked-out' : ''}" data-split-half="1">
         <div style="display:flex;justify-content:space-between;font-size:0.76rem;font-weight:900;color:var(--p2-color);"><span>Player 2</span><span>Score: ${game.scores[1]} / ${game.targetScore}</span></div>
         ${p2Body}
       </div>
@@ -1304,7 +1369,7 @@ function renderMathBlitzArena() {
         <span style="color:var(--text-secondary);">First to ${game.targetScore}</span>
         <span style="color:var(--p2-color);">P2: ${game.scores[1]}</span>
       </div>
-      <div class="split-half bottom-half ${game.isPlayerLocked(0) && !revealHtml ? 'locked-out' : ''}">
+      <div class="split-half bottom-half ${game.isPlayerLocked(0) && !revealHtml ? 'locked-out' : ''}" data-split-half="0">
         <div style="display:flex;justify-content:space-between;font-size:0.76rem;font-weight:900;color:var(--p1-color);"><span>${escapeHtml(p1Name)}</span><span>Score: ${game.scores[0]} / ${game.targetScore}</span></div>
         ${p1Body}
       </div>
@@ -1312,9 +1377,14 @@ function renderMathBlitzArena() {
   `;
 }
 
-function processMathResult(res) {
+function processMathResult(res, playerIdxFallback = 0) {
   if (!res || !res.accepted) return;
-  if (res.pending) { soundManager.playClick(); render(); return; }
+  const pIdx = typeof res.playerIndex === 'number' ? res.playerIndex : playerIdxFallback;
+  if (res.pending) {
+    soundManager.playClick();
+    if (!syncMathNumpadDisplay(pIdx)) render();
+    return;
+  }
   if (appState.online.active) {
     if (res.correct) {
       const game = appState.activeGame;
@@ -1331,12 +1401,16 @@ function processMathResult(res) {
     } else {
       soundManager.playErrorBuzz();
       fx.haptic([24, 30, 24]);
-      render();
-      appState.lockRefreshIds.push(setTimeout(() => render(), MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
+      syncMathNumpadDisplay(pIdx);
+      if (!syncSplitHalfLockUI(pIdx, true)) render();
+      appState.lockRefreshIds.push(setTimeout(() => {
+        if (!syncSplitHalfLockUI(pIdx, appState.activeGame?.isPlayerLocked(pIdx))) render();
+      }, MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
     }
     return;
   }
   if (res.correct) {
+    clearQuizLockTimers();
     soundManager.playCorrectChime();
     fx.haptic(16);
     fx.burst(undefined, undefined, '#4ade80', 16);
@@ -1353,8 +1427,11 @@ function processMathResult(res) {
     appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 4000);
   } else {
     soundManager.playErrorBuzz();
-    render();
-    appState.lockRefreshIds.push(setTimeout(() => render(), MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
+    syncMathNumpadDisplay(pIdx);
+    if (!syncSplitHalfLockUI(pIdx, true)) render();
+    appState.lockRefreshIds.push(setTimeout(() => {
+      if (!syncSplitHalfLockUI(pIdx, appState.activeGame?.isPlayerLocked(pIdx))) render();
+    }, MATH_BLITZ_CONFIG.wrongPenaltyMs + 40));
   }
 }
 
@@ -1407,13 +1484,13 @@ function renderLexiDuelArena() {
   if (cfg.vsAI || appState.online.active) {
     const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
     const body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(myIdx)}`;
-    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !meaningHtml ? 'locked-out' : ''}">${body}</div></div>`;
+    return `<div class="split-arena"><div class="split-half bottom-half ${game.isPlayerLocked(myIdx) && !meaningHtml ? 'locked-out' : ''}" data-split-half="${myIdx}">${body}</div></div>`;
   }
   const p2Body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(1)}`;
   const p1Body = meaningHtml || `${questionCard}${renderLexiOptionsForPlayer(0)}`;
   return `
     <div class="split-arena">
-      <div class="split-half top-half ${game.isPlayerLocked(1) && !meaningHtml ? 'locked-out' : ''}">
+      <div class="split-half top-half ${game.isPlayerLocked(1) && !meaningHtml ? 'locked-out' : ''}" data-split-half="1">
         <div style="display:flex;justify-content:space-between;font-size:0.76rem;font-weight:900;color:var(--p2-color);"><span>Player 2</span><span>Score: ${game.scores[1]} / ${game.targetScore}</span></div>
         ${p2Body}
       </div>
@@ -1422,7 +1499,7 @@ function renderLexiDuelArena() {
         <span style="color:var(--text-secondary);">First to ${game.targetScore} · Better English</span>
         <span style="color:var(--p2-color);">P2: ${game.scores[1]}</span>
       </div>
-      <div class="split-half bottom-half ${game.isPlayerLocked(0) && !meaningHtml ? 'locked-out' : ''}">
+      <div class="split-half bottom-half ${game.isPlayerLocked(0) && !meaningHtml ? 'locked-out' : ''}" data-split-half="0">
         <div style="display:flex;justify-content:space-between;font-size:0.76rem;font-weight:900;color:var(--p1-color);"><span>${escapeHtml(p1Name)}</span><span>Score: ${game.scores[0]} / ${game.targetScore}</span></div>
         ${p1Body}
       </div>
@@ -1450,13 +1527,16 @@ function handleLexiChoice(playerIdx, chosenOpt) {
     } else {
       soundManager.playErrorBuzz();
       fx.haptic([24, 30, 24]);
-      render();
-      appState.lockRefreshIds.push(setTimeout(() => render(), LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
+      if (!syncSplitHalfLockUI(playerIdx, true)) render();
+      appState.lockRefreshIds.push(setTimeout(() => {
+        if (!syncSplitHalfLockUI(playerIdx, appState.activeGame?.isPlayerLocked(playerIdx))) render();
+      }, LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
     }
     return;
   }
 
   if (res.correct) {
+    clearQuizLockTimers();
     soundManager.playCorrectChime();
     fx.haptic(16);
     fx.burst(undefined, undefined, '#4ade80', 16);
@@ -1468,8 +1548,10 @@ function handleLexiChoice(playerIdx, chosenOpt) {
     appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), LEXI_DUEL_CONFIG.meaningReadDurationMs);
   } else {
     soundManager.playErrorBuzz();
-    render();
-    appState.lockRefreshIds.push(setTimeout(() => render(), LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
+    if (!syncSplitHalfLockUI(playerIdx, true)) render();
+    appState.lockRefreshIds.push(setTimeout(() => {
+      if (!syncSplitHalfLockUI(playerIdx, appState.activeGame?.isPlayerLocked(playerIdx))) render();
+    }, LEXI_DUEL_CONFIG.wrongPenaltyMs + 40));
   }
 }
 
@@ -1623,9 +1705,14 @@ async function finalizeMatch(extra = {}) {
     soundManager.playDraw();
   }
 
+  const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
+  const modalMyIdx = isOnline ? appState.online.myPlayerIdx : 0;
+  const isTttModal = mode === GAME_MODES.TIC_TAC_TOE;
+  const p1ModalSkin = modalMyIdx === 0 ? profileManager.profile.skinId : 'classic';
+  const p2ModalSkin = modalMyIdx === 1 ? profileManager.profile.skinId : 'classic';
   const heading = outcome === 'win' ? 'VICTORY!' : outcome === 'loss' ? (cfg.vsAI || isOnline ? 'DEFEAT' : 'PLAYER 2 WINS') : 'MATCH DRAWN';
   const p1Name = isOnline ? (room?.players?.host?.displayName || 'Host') : profileManager.profile.displayName;
-  const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(cfg.p2Mascot).name} AI` : 'Player 2');
+  const p2Name = isOnline ? (room?.players?.guest?.displayName || 'Guest') : (cfg.vsAI ? `${getMascot(p2Mascot).name} AI` : 'Player 2');
   const mins = Math.floor(durationSec / 60);
   const secs = durationSec % 60;
   const durLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
@@ -1642,12 +1729,12 @@ async function finalizeMatch(extra = {}) {
     <h2 style="margin:4px 0 8px;font-size:1.65rem;font-weight:900;color:${outcome === 'win' ? 'var(--accent-gold)' : 'var(--text-primary)'};">${heading}</h2>
     <div class="victory-duel-row">
       <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
-        ${renderMascotHTML(cfg.p1Mascot, { size: 46, skinId: isOnline ? 'classic' : profileManager.profile.skinId })}
+        ${isTttModal ? renderTttAvatarWithBadge(p1Mascot, 0, modalMyIdx, { size: 46, skinId: p1ModalSkin }) : renderMascotHTML(p1Mascot, { size: 46, skinId: p1ModalSkin })}
         <div style="font-size:0.75rem;font-weight:900;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p1Name)}</div>
       </div>
       <div style="font-size:0.86rem;font-weight:900;color:var(--accent-gold);">${escapeHtml(scoreSummary)}</div>
       <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
-        ${renderMascotHTML(cfg.p2Mascot, { size: 46 })}
+        ${isTttModal ? renderTttAvatarWithBadge(p2Mascot, 1, modalMyIdx, { size: 46, skinId: p2ModalSkin }) : renderMascotHTML(p2Mascot, { size: 46, skinId: p2ModalSkin })}
         <div style="font-size:0.75rem;font-weight:900;max-width:95px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p2Name)}</div>
       </div>
     </div>
@@ -1947,6 +2034,8 @@ function handleOnlineRoomSnapshot(room) {
   const prevRoom = appState.online.room;
   const prevGuest = prevRoom?.players?.guest;
   appState.online.room = room;
+  if (room.players?.host?.mascotId) appState.matchConfig.p1Mascot = room.players.host.mascotId;
+  if (room.players?.guest?.mascotId) appState.matchConfig.p2Mascot = room.players.guest.mascotId;
 
   if ((!prevGuest || prevGuest.left) && room.players?.guest && !room.players.guest.left && onlineService.currentRole === 'host') {
     soundManager.playOnlinePing();
@@ -2864,14 +2953,6 @@ function bindViewEvents() {
       renderChrome(); render();
     })
   );
-  main.querySelectorAll('[data-quick-hero]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      soundManager.playClick();
-      await profileManager.updateProfile({ mascotId: b.dataset.quickHero });
-      appState.matchConfig.p1Mascot = b.dataset.quickHero;
-      render();
-    })
-  );
   $('home-share-app-btn')?.addEventListener('click', () => shareQuadraArenaApp());
   $('quick-play-btn')?.addEventListener('click', () => {
     soundManager.playClick();
@@ -2900,8 +2981,6 @@ function bindViewEvents() {
   $('dd-cols-slider')?.addEventListener('input', (e) => { appState.matchConfig.dotDashCols = Number(e.target.value); render(); });
   main.querySelectorAll('[data-math-cat]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.matchConfig.mathCategory = toggleMultiCat(appState.matchConfig.mathCategory, b.dataset.mathCat); render(); }));
   main.querySelectorAll('[data-lexi-cat]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.matchConfig.lexiCategory = toggleMultiCat(appState.matchConfig.lexiCategory, b.dataset.lexiCat); render(); }));
-  main.querySelectorAll('[data-p1-mascot]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.matchConfig.p1Mascot = b.dataset.p1Mascot; render(); }));
-  main.querySelectorAll('[data-p2-mascot]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.matchConfig.p2Mascot = b.dataset.p2Mascot; render(); }));
   $('start-match-btn')?.addEventListener('click', () => { soundManager.playClick(); startMatch(appState.selectedGame); });
 
   $('exit-match-btn')?.addEventListener('click', () => {
@@ -2930,11 +3009,52 @@ function bindViewEvents() {
   main.querySelectorAll('[data-bt-cell]').forEach((c) => c.addEventListener('click', () => handleBeastTacCell(Number(c.dataset.btCell))));
   main.querySelectorAll('[data-ut-b]').forEach((c) => c.addEventListener('click', () => handleUltimateCell(Number(c.dataset.utB), Number(c.dataset.utC))));
   main.querySelectorAll('[data-dd-type]').forEach((l) => l.addEventListener('click', () => handleDotDashEdge(l.dataset.ddType, Number(l.dataset.ddR), Number(l.dataset.ddC))));
-  main.querySelectorAll('[data-math-opt]').forEach((b) => b.addEventListener('click', () => { if (!appState.quizAdvanceId) processMathResult(appState.activeGame.submitAnswer(Number(b.dataset.player), Number(b.dataset.mathOpt), Date.now())); }));
-  main.querySelectorAll('[data-math-digit]').forEach((b) => b.addEventListener('click', () => { if (!appState.quizAdvanceId) processMathResult(appState.activeGame.appendDigit(Number(b.dataset.player), Number(b.dataset.mathDigit), Date.now())); }));
-  main.querySelectorAll('[data-math-back]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.activeGame.backspaceDigit(Number(b.dataset.mathBack)); render(); }));
-  main.querySelectorAll('[data-math-clear]').forEach((b) => b.addEventListener('click', () => { soundManager.playClick(); appState.activeGame.clearDigits(Number(b.dataset.mathClear)); render(); }));
-  main.querySelectorAll('[data-lexi-opt]').forEach((b) => b.addEventListener('click', () => handleLexiChoice(Number(b.dataset.player), b.dataset.lexiOpt)));
+  const bindSplitPointer = (el, playerIdx, handler) => {
+    const clearPress = () => el.classList.remove('is-pressed');
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button && e.button !== 0) return;
+      e.preventDefault();
+      if (el.disabled) return;
+      if (!acquireSplitPlayerLock(playerIdx)) return;
+      el.classList.add('is-pressed');
+      setTimeout(clearPress, 120);
+      handler(e);
+    });
+    el.addEventListener('pointerup', clearPress);
+    el.addEventListener('pointercancel', clearPress);
+  };
+  main.querySelectorAll('[data-math-opt]').forEach((b) => {
+    const pIdx = Number(b.dataset.player);
+    bindSplitPointer(b, pIdx, () => {
+      if (!appState.quizAdvanceId) processMathResult(appState.activeGame.submitAnswer(pIdx, Number(b.dataset.mathOpt), Date.now()), pIdx);
+    });
+  });
+  main.querySelectorAll('[data-math-digit]').forEach((b) => {
+    const pIdx = Number(b.dataset.player);
+    bindSplitPointer(b, pIdx, () => {
+      if (!appState.quizAdvanceId) processMathResult(appState.activeGame.appendDigit(pIdx, Number(b.dataset.mathDigit), Date.now()), pIdx);
+    });
+  });
+  main.querySelectorAll('[data-math-back]').forEach((b) => {
+    const pIdx = Number(b.dataset.mathBack);
+    bindSplitPointer(b, pIdx, () => {
+      soundManager.playClick();
+      appState.activeGame.backspaceDigit(pIdx);
+      if (!syncMathNumpadDisplay(pIdx)) render();
+    });
+  });
+  main.querySelectorAll('[data-math-clear]').forEach((b) => {
+    const pIdx = Number(b.dataset.mathClear);
+    bindSplitPointer(b, pIdx, () => {
+      soundManager.playClick();
+      appState.activeGame.clearDigits(pIdx);
+      if (!syncMathNumpadDisplay(pIdx)) render();
+    });
+  });
+  main.querySelectorAll('[data-lexi-opt]').forEach((b) => {
+    const pIdx = Number(b.dataset.player);
+    bindSplitPointer(b, pIdx, () => handleLexiChoice(pIdx, b.dataset.lexiOpt));
+  });
   main.querySelectorAll('[data-math-next]').forEach((b) => b.addEventListener('click', () => { if (appState.online.active) return; soundManager.playClick(); advanceMathRoundNow(); }));
   main.querySelectorAll('[data-lexi-next]').forEach((b) => b.addEventListener('click', () => { if (appState.online.active) return; soundManager.playClick(); advanceLexiRoundNow(); }));
 
