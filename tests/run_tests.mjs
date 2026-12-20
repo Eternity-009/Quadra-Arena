@@ -130,7 +130,12 @@ await test('Online claimQuizRound enforces applyLocally:false and strict write-o
     assert.equal(r.ok, false, `Expected rejection for matchSeq: ${String(badSeq)}`);
     assert.equal(r.won, false);
   }
-  assert.equal(store.size, 0, 'No RTDB write should happen for invalid matchSeq');
+  for (const badPlayer of [-1, 2, 99, '0', null, undefined]) {
+    const r = await host.claimQuizRound('TEST13', 1, 0, badPlayer);
+    assert.equal(r.ok, false, `Expected rejection for playerIndex: ${String(badPlayer)}`);
+    assert.equal(r.won, false);
+  }
+  assert.equal(store.size, 0, 'No RTDB write should happen for invalid matchSeq or playerIndex');
 
   // Numeric string matchSeq ('9') must normalize cleanly and compare against seqNum (9)
   const strTx = await host.claimQuizRound('TEST13', '9', 0, 0);
