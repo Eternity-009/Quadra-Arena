@@ -344,7 +344,16 @@ function renderHome() {
       <div class="games-grid">${cardsHtml}</div>
     </section>
 
-
+    <section class="lobby-banner" style="margin-top:12px;padding:12px 14px;">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+        <div style="width:36px;height:36px;border-radius:11px;display:grid;place-items:center;background:var(--accent-primary-soft);color:var(--accent-primary);flex-shrink:0;">${icon('share', 17)}</div>
+        <div style="min-width:0;">
+          <div style="font-size:0.86rem;font-weight:900;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Share Quadra Arena</div>
+          <div style="font-size:0.71rem;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Play in Browser &amp; Android APK links</div>
+        </div>
+      </div>
+      <button class="btn btn-primary btn-sm" id="home-share-app-btn" type="button">${icon('share', 14)} Share</button>
+    </section>
   `;
 }
 
@@ -597,7 +606,7 @@ function startMatch(mode, isOnline = false, { skipSplash = false, firstPlayerIdx
   appState.matchStartTime = Date.now();
 
   const cfg = appState.matchConfig;
-  if (cfg.p1Mascot === cfg.p2Mascot) cfg.p2Mascot = getDistinctRivalMascot(cfg.p1Mascot);
+  if (!isOnline && cfg.vsAI && cfg.p1Mascot === cfg.p2Mascot) cfg.p2Mascot = getDistinctRivalMascot(cfg.p1Mascot);
 
   const starter = isOnline
     ? (firstPlayerIdx === 1 ? 1 : 0)
@@ -1719,6 +1728,28 @@ async function finalizeMatch(extra = {}) {
   });
 }
 
+async function shareQuadraArenaApp() {
+  soundManager.playClick();
+  const webUrl = 'https://eternity-009.github.io/Quadra-Arena/';
+  const apkUrl = 'https://github.com/Eternity-009/Quadra-Arena/releases/latest/download/Quadra.Arena.apk';
+  const shareText = [
+    '🎮 Play Quadra Arena with me — Tic-Tac-Toe, Dot Dash, Math Blitz & Lexi Duel!',
+    '',
+    `🌐 Play in Browser: ${webUrl}`,
+    `📲 Download Android APK: ${apkUrl}`,
+  ].join('\n');
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: 'Quadra Arena', text: shareText });
+      return;
+    }
+  } catch {
+    // Fall back to clipboard
+  }
+  copyTextSafe(shareText);
+  showToast('Invite Copied!', 'Play in Browser + APK download links copied.');
+}
+
 function copyTextSafe(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
   else fallbackCopy(text);
@@ -1856,9 +1887,6 @@ function startOnlineMatchLocal(room, { silentReconnect = false } = {}) {
   appState.matchConfig.difficulty = rc.difficulty || 'medium';
   appState.matchConfig.p1Mascot = room.players?.host?.mascotId || 'sakura_chan';
   appState.matchConfig.p2Mascot = room.players?.guest?.mascotId || 'shiba_kun';
-  if (appState.matchConfig.p2Mascot === appState.matchConfig.p1Mascot) {
-    appState.matchConfig.p2Mascot = getDistinctRivalMascot(appState.matchConfig.p1Mascot);
-  }
 
   const fpIdx = room.firstPlayerIdx === 1 ? 1 : 0;
   appState.online.turnFairness.starter = fpIdx;
@@ -2654,27 +2682,7 @@ function openSettingsModal() {
     showToast('Math & Vocabs Updated!', 'Fresh vocabulary & Math Boosters are now mixed into the arena.');
   });
 
-  $('pro-share-app-btn')?.addEventListener('click', async () => {
-    soundManager.playClick();
-    const webUrl = 'https://eternity-009.github.io/Quadra-Arena/';
-    const apkUrl = 'https://github.com/Eternity-009/Quadra-Arena/releases/latest/download/Quadra.Arena.apk';
-    const shareText = [
-      '🎮 Play Quadra Arena with me — Tic-Tac-Toe, Dot Dash, Math Blitz & Lexi Duel!',
-      '',
-      `🌐 Play in Browser: ${webUrl}`,
-      `📲 Download Android APK: ${apkUrl}`,
-    ].join('\n');
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: 'Quadra Arena', text: shareText });
-        return;
-      }
-    } catch {
-      // Fall back to clipboard
-    }
-    copyTextSafe(shareText);
-    showToast('Invite Copied!', 'Play in Browser + APK download links copied.');
-  });
+  $('pro-share-app-btn')?.addEventListener('click', () => shareQuadraArenaApp());
 
   $('export-data-btn')?.addEventListener('click', () => {
     copyTextSafe(profileManager.exportDataJSON());
@@ -2864,6 +2872,7 @@ function bindViewEvents() {
       render();
     })
   );
+  $('home-share-app-btn')?.addEventListener('click', () => shareQuadraArenaApp());
   $('quick-play-btn')?.addEventListener('click', () => {
     soundManager.playClick();
     appState.matchConfig.vsAI = false;
