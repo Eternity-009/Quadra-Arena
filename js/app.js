@@ -130,17 +130,54 @@ function showToast(title, body = '', durationMs = 3600) {
   }, durationMs);
 }
 
+let _lastFocusedBeforeModal = null;
+function _handleModalKeydown(e) {
+  if (e.key === 'Escape') {
+    closeModal();
+    return;
+  }
+  if (e.key === 'Tab') {
+    const dialog = document.querySelector('#modal-root .modal-card');
+    if (!dialog) return;
+    const focusables = [...dialog.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    if (focusables.length === 0) {
+      e.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+}
+
 function closeModal() {
+  document.removeEventListener('keydown', _handleModalKeydown);
   const root = $('modal-root');
   if (root) root.innerHTML = '';
+  if (_lastFocusedBeforeModal && typeof _lastFocusedBeforeModal.focus === 'function') {
+    try { _lastFocusedBeforeModal.focus(); } catch {}
+  }
+  _lastFocusedBeforeModal = null;
 }
 
 function showModal(html) {
   const root = $('modal-root');
   if (!root) return;
-  root.innerHTML = `<div class="modal-backdrop" id="modal-backdrop"><div class="modal-card">${html}</div></div>`;
+  if (!_lastFocusedBeforeModal && document.activeElement instanceof HTMLElement) {
+    _lastFocusedBeforeModal = document.activeElement;
+  }
+  root.innerHTML = `<div class="modal-backdrop" id="modal-backdrop"><div class="modal-card" role="dialog" aria-modal="true" aria-label="Dialog" tabindex="-1">${html}</div></div>`;
   const bd = $('modal-backdrop');
   if (bd) bd.addEventListener('click', (e) => { if (e.target === bd) closeModal(); });
+  document.addEventListener('keydown', _handleModalKeydown);
+  root.querySelector('.modal-card')?.focus();
 }
 
 function showSheetModal(title, subtitle, bodyHtml) {
@@ -158,12 +195,15 @@ function showSheetModal(title, subtitle, bodyHtml) {
     existingBody.scrollTop = prevScroll;
     return;
   }
+  if (!_lastFocusedBeforeModal && document.activeElement instanceof HTMLElement) {
+    _lastFocusedBeforeModal = document.activeElement;
+  }
   root.innerHTML = `
     <div class="modal-backdrop" id="modal-backdrop">
-      <div class="modal-card sheet-modal">
+      <div class="modal-card sheet-modal" role="dialog" aria-modal="true" aria-labelledby="sheet-modal-title" tabindex="-1">
         <div class="sheet-header">
           <div>
-            <h2 class="sheet-title">${escapeHtml(title)}</h2>
+            <h2 class="sheet-title" id="sheet-modal-title">${escapeHtml(title)}</h2>
             ${subtitle ? `<div class="sheet-sub">${escapeHtml(subtitle)}</div>` : ''}
           </div>
           <button type="button" class="sheet-close-btn" id="sheet-close-btn" aria-label="Close">×</button>
@@ -175,6 +215,8 @@ function showSheetModal(title, subtitle, bodyHtml) {
   const bd = $('modal-backdrop');
   if (bd) bd.addEventListener('click', (e) => { if (e.target === bd) closeModal(); });
   $('sheet-close-btn')?.addEventListener('click', () => { soundManager.playClick(); closeModal(); });
+  document.addEventListener('keydown', _handleModalKeydown);
+  root.querySelector('.modal-card')?.focus();
 }
 
 function cleanupActiveMatch() {
@@ -305,7 +347,7 @@ function renderChrome() {
     navRoot.innerHTML = items
       .map((it) => {
         const active = appState.view === it.id || (appState.view === 'setup' && it.id === 'home');
-        return `<button class="nav-item ${active ? 'active' : ''}" data-nav="${it.id}" type="button">${icon(it.ic, 19)}<span>${it.label}</span></button>`;
+        return `<button class="nav-item ${active ? 'active' : ''}" data-nav="${it.id}" type="button" ${active ? 'aria-current="page"' : ''}>${icon(it.ic, 19)}<span>${it.label}</span></button>`;
       })
       .join('');
     navRoot.querySelectorAll('[data-nav]').forEach((btn) => btn.addEventListener('click', () => navigate(btn.dataset.nav)));
@@ -1035,7 +1077,10 @@ function renderBeastTacBoard() {
         ? `<span class="ttt-cell-badge ${ownerCls}" aria-hidden="true">${markLabel}</span>`
         : '';
       const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1) || (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
-      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" data-cell-val="${val === null ? '' : val}" data-cell-vanish="${isVanish ? '1' : '0'}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}</button>`;
+      const rowNum = Math.floor(idx / 3) + 1;
+      const colNum = (idx % 3) + 1;
+      const cellDesc = val === null ? 'Empty' : (isMine ? `Your ${markLabel}` : `Opponent ${markLabel}`);
+      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" data-cell-val="${val === null ? '' : val}" data-cell-vanish="${isVanish ? '1' : '0'}" aria-label="Row ${rowNum}, Column ${colNum}, ${cellDesc}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}</button>`;
     })
     .join('');
 
@@ -1094,6 +1139,10 @@ function patchBeastTacBoardDOM() {
       (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
 
     cell.disabled = disabled;
+    const rowNum = Math.floor(idx / 3) + 1;
+    const colNum = (idx % 3) + 1;
+    const markLbl = val === 0 ? 'X' : val === 1 ? 'O' : '';
+    cell.setAttribute('aria-label', `Row ${rowNum}, Column ${colNum}, ${val === null ? 'Empty' : (isMine ? `Your ${markLbl}` : `Opponent ${markLbl}`)}`);
     cell.classList.toggle('ttt-owned', !neonMode && val !== null);
     cell.classList.toggle('owner-you', !neonMode && isMine);
     cell.classList.toggle('owner-opp', !neonMode && isOpp);
@@ -2381,7 +2430,7 @@ function handleOnlineRoomSnapshot(room) {
     let quizStateChanged = false;
     if (room.roundWinners) {
       const entries = Object.entries(room.roundWinners)
-        .map(([k, v]) => [Number(k), v])
+        .map(([k, v]) => [typeof v?.roundIdx === 'number' ? v.roundIdx : Number(k), v])
         .filter(([idx, v]) => Number.isFinite(idx) && v && v.matchSeq === appState.online.matchSeq)
         .sort(([a], [b]) => a - b);
       quizStateChanged = syncOnlineQuizRoundWinners(entries, { silentReplay: justReconnected });

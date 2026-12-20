@@ -40,8 +40,17 @@ class StorageEngine {
         };
         req.onsuccess = (e) => {
           this.db = e.target.result;
+          this.db.onversionchange = () => {
+            try { this.db.close(); } catch {}
+            this.db = null;
+            this._readyPromise = null;
+          };
           this.backend = 'indexedDB';
           resolve('indexedDB');
+        };
+        req.onblocked = () => {
+          this.backend = this._canUseLocalStorage() ? 'localStorage' : 'memory';
+          resolve(this.backend);
         };
         req.onerror = () => {
           this.backend = this._canUseLocalStorage() ? 'localStorage' : 'memory';

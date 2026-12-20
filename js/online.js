@@ -612,17 +612,19 @@ export class OnlineMultiplayerService {
     try {
       if (!this._isSocketConnected) await this.ensureConnected();
       const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
-      const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundIdx}`);
+      const seqNum = Math.max(1, Number(matchSeq) || 1);
+      const roundKey = String(seqNum * 1000 + Number(roundIdx));
+      const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundKey}`);
       const txRes = await withTimeout(
         runTransaction(
           roundRef,
           (current) => {
-            if (current !== null && current.matchSeq === matchSeq) {
-              return; // Already claimed on server for this match
+            if (current !== null) {
+              return; // Already claimed on server (strict write-once compliant for every rematch!)
             }
             return {
-              matchSeq,
-              roundIdx,
+              matchSeq: seqNum,
+              roundIdx: Number(roundIdx),
               playerIndex,
               uid: this.user.uid,
               ts: serverTimestamp(),
