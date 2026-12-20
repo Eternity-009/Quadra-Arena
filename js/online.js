@@ -1,15 +1,18 @@
 /**
- * QUADRA ARENA v3.0.0 — Pro Real-Time Online Multiplayer Engine (Firebase Auth + RTDB)
+ * QUADRA ARENA v3.0.1 — Pro Real-Time Online Multiplayer Engine (Firebase Auth + RTDB)
+ * - Background/foreground WebSocket resilience (visibilitychange, pageshow, focus, online)
+ * - Zombie mobile socket cycle (goOffline -> goOnline) + instant fresh snapshot pull
+ * - Rules-compliant atomic match start (zero silent PERMISSION_DENIED rollbacks)
+ * - Match-scoped moves (matchSeq tagged) — no parent-node wipes required on rematch
+ * - Lightweight lobby safety sync so Guest never gets stuck on "Waiting for Host"
  * - Atomic runTransaction for guest slot claiming & authoritative quiz round winners
  * - Live presence (connected vs left vs reconnecting) with awaited onDisconnect
- * - Exact-position session reconnect after network drops or reloads
  * - 2-Way Rematch handshake + Play Another Game Together coordination
- * - Graceful "Rooms Busy" safeguard when Spark free-tier slots are saturated
  */
 
 const CONFIG_STORAGE_KEY = 'qa_firebase_config';
 const SESSION_ROOM_KEY = 'qa_active_online_room';
-const CONNECT_TIMEOUT_MS = 8000;
+const CONNECT_TIMEOUT_MS = 8500;
 
 export const DEFAULT_FIREBASE_CONFIG = {
   apiKey: 'AIzaSyBK0ATP-VB1lz0CCFVx6OdRlrr_dxWCBbg',
@@ -71,12 +74,178 @@ export class OnlineMultiplayerService {
     this.currentRole = null; // 'host' | 'guest'
     this._unsubRoom = null;
     this._unsubConn = null;
+    this._unsubOffset = null;
+    this._roomCallback = null;
     this._heartbeatTimer = null;
+    this._lobbyPollTimer = null;
     this._serverOffsetMs = 0;
+    this._isSocketConnected = false;
+    this._lastSnapshotAt = 0;
+    this._lastRoomStatus = null;
+    this._lastRecoverAt = 0;
+    this._lifecycleBound = false;
+    this._globalConnBound = false;
+    this._cyclingSocket = false;
   }
 
   nowServerMs() {
     return Date.now() + (this._serverOffsetMs || 0);
+  }
+
+  isSocketConnected() {
+    return this._isSocketConnected;
+  }
+
+  _bindLifecycleListeners() {
+    if (this._lifecycleBound || typeof window === 'undefined' || typeof document === 'undefined') return;
+    this._lifecycleBound = true;
+
+    const triggerRecover = (reason) => {
+      if (!this.currentRoomCode) return;
+      this.recoverConnection(reason).catch(() => {});
+    };
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        triggerRecover('visibility');
+      }
+    });
+    window.addEventListener('pageshow', () => triggerRecover('pageshow'));
+    window.addEventListener('focus', () => triggerRecover('focus'));
+    window.addEventListener('online', () => triggerRecover('online'));
+  }
+
+  _bindGlobalConnectionMonitor() {
+    if (this._globalConnBound || !this.db || !this.sdk) return;
+    this._globalConnBound = true;
+    try {
+      const { ref, onValue } = this.sdk.dbMod;
+      onValue(ref(this.db, '.info/connected'), (snap) => {
+        this._isSocketConnected = snap.val() === true;
+      });
+    } catch {}
+  }
+
+  async _waitForSocketConnected(maxWaitMs = 2500) {
+    if (this._isSocketConnected) return true;
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      if (this._isSocketConnected) return true;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    return this._isSocketConnected;
+  }
+
+  async ensureConnected() {
+    if (!this.db || !this.sdk) {
+      const conn = await this.connect();
+      if (!conn.connected) return false;
+    }
+    if (!this.isOnlineBrowser()) return false;
+    this._bindGlobalConnectionMonitor();
+    if (this._isSocketConnected) return true;
+
+    const { goOffline, goOnline } = this.sdk.dbMod;
+    try {
+      if (typeof goOnline === 'function') goOnline(this.db);
+    } catch {}
+    if (await this._waitForSocketConnected(1400)) return true;
+
+    // Force-cycle zombie mobile WebSocket after background freeze
+    if (!this._cyclingSocket && typeof goOffline === 'function' && typeof goOnline === 'function') {
+      this._cyclingSocket = true;
+      try {
+        goOffline(this.db);
+        await new Promise((r) => setTimeout(r, 150));
+        goOnline(this.db);
+      } catch {} finally {
+        this._cyclingSocket = false;
+      }
+      await this._waitForSocketConnected(2200);
+    }
+    return this._isSocketConnected;
+  }
+
+  async recoverConnection(reason = 'manual') {
+    const code = this.currentRoomCode;
+    const role = this.currentRole;
+    if (!code || !role || !this.db || !this.sdk) return { ok: false };
+    if (!this.isOnlineBrowser()) return { ok: false, reason: 'OFFLINE' };
+
+    const now = Date.now();
+    if (reason !== 'manual' && now - this._lastRecoverAt < 650) {
+      return { ok: true, skipped: true };
+    }
+    this._lastRecoverAt = now;
+
+    await this.ensureConnected();
+
+    const { ref, get, update, onDisconnect, serverTimestamp } = this.sdk.dbMod;
+    const playerRef = ref(this.db, `rooms/${code}/players/${role}`);
+
+    try {
+      await onDisconnect(playerRef).update({ connected: false, lastSeen: serverTimestamp() });
+      await update(playerRef, {
+        connected: true,
+        left: false,
+        heartbeatAt: this.nowServerMs(),
+        lastSeen: serverTimestamp(),
+      });
+    } catch {}
+
+    // Force-pull latest room snapshot so missed background events sync immediately
+    try {
+      const snap = await withTimeout(get(ref(this.db, `rooms/${code}`)), 5000);
+      if (this.currentRoomCode === code && typeof this._roomCallback === 'function') {
+        const val = snap.exists() ? snap.val() : null;
+        this._lastSnapshotAt = Date.now();
+        this._lastRoomStatus = val?.status || null;
+        this._roomCallback(val);
+      }
+      return { ok: true, room: snap.exists() ? snap.val() : null };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async syncRoomNow() {
+    const code = this.currentRoomCode;
+    if (!code || !this.db || !this.sdk) return null;
+    try {
+      const { ref, get } = this.sdk.dbMod;
+      const snap = await withTimeout(get(ref(this.db, `rooms/${code}`)), 5000);
+      const val = snap.exists() ? snap.val() : null;
+      this._lastSnapshotAt = Date.now();
+      this._lastRoomStatus = val?.status || null;
+      if (typeof this._roomCallback === 'function') this._roomCallback(val);
+      return val;
+    } catch {
+      return null;
+    }
+  }
+
+  _startLobbySafetyPoll(code) {
+    this._stopLobbySafetyPoll();
+    if (!this.db || !this.sdk || !code) return;
+    this._lobbyPollTimer = setInterval(() => {
+      if (this.currentRoomCode !== code) {
+        this._stopLobbySafetyPoll();
+        return;
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!this.isOnlineBrowser()) return;
+      // Only poll while waiting in lobby AND no push received recently
+      if (this._lastRoomStatus && this._lastRoomStatus !== 'waiting') return;
+      if (Date.now() - this._lastSnapshotAt < 2600) return;
+      this.syncRoomNow().catch(() => {});
+    }, 3000);
+  }
+
+  _stopLobbySafetyPoll() {
+    if (this._lobbyPollTimer) {
+      clearInterval(this._lobbyPollTimer);
+      this._lobbyPollTimer = null;
+    }
   }
 
   _startHeartbeat(code, role) {
@@ -193,6 +362,8 @@ export class OnlineMultiplayerService {
       return { connected: false, reason: 'OFFLINE' };
     }
     if (this.user && this.db) {
+      this._bindLifecycleListeners();
+      this._bindGlobalConnectionMonitor();
       return { connected: true, uid: this.user.uid };
     }
 
@@ -212,6 +383,8 @@ export class OnlineMultiplayerService {
 
       const cred = await withTimeout(authMod.signInAnonymously(this.auth));
       this.user = cred.user;
+      this._bindLifecycleListeners();
+      this._bindGlobalConnectionMonitor();
       return { connected: true, uid: this.user.uid };
     } catch (err) {
       if (isBusyOrLimitError(err)) {
@@ -228,27 +401,45 @@ export class OnlineMultiplayerService {
       try { this._unsubConn(); } catch {}
       this._unsubConn = null;
     }
+    if (this._unsubOffset) {
+      try { this._unsubOffset(); } catch {}
+      this._unsubOffset = null;
+    }
     const playerRef = ref(this.db, `rooms/${code}/players/${role}`);
     const connectedRef = ref(this.db, '.info/connected');
 
     try {
       const offsetRef = ref(this.db, '.info/serverTimeOffset');
-      onValue(offsetRef, (os) => {
+      this._unsubOffset = onValue(offsetRef, (os) => {
         if (typeof os.val() === 'number') this._serverOffsetMs = os.val();
       });
     } catch {}
 
     try {
       await onDisconnect(playerRef).update({ connected: false, lastSeen: serverTimestamp() });
-      await update(playerRef, { connected: true, left: false, heartbeatAt: this.nowServerMs(), lastSeen: serverTimestamp() });
+      await update(playerRef, {
+        connected: true,
+        left: false,
+        heartbeatAt: this.nowServerMs(),
+        lastSeen: serverTimestamp(),
+      });
     } catch {}
     this._startHeartbeat(code, role);
 
     this._unsubConn = onValue(connectedRef, async (snap) => {
-      if (snap.val() === true && this.currentRoomCode === code && this.currentRole === role) {
+      const isConn = snap.val() === true;
+      this._isSocketConnected = isConn;
+      if (isConn && this.currentRoomCode === code && this.currentRole === role) {
         try {
           await onDisconnect(playerRef).update({ connected: false, lastSeen: serverTimestamp() });
-          await update(playerRef, { connected: true, left: false, lastSeen: serverTimestamp() });
+          await update(playerRef, {
+            connected: true,
+            left: false,
+            heartbeatAt: this.nowServerMs(),
+            lastSeen: serverTimestamp(),
+          });
+          // Pull latest snapshot right after a reconnect so nothing was missed
+          this.syncRoomNow().catch(() => {});
         } catch {}
       }
     });
@@ -259,6 +450,7 @@ export class OnlineMultiplayerService {
     if (!conn.connected) return { ok: false, busy: Boolean(conn.busy), error: conn.reason };
 
     try {
+      await this.ensureConnected();
       const { ref, set, serverTimestamp } = this.sdk.dbMod;
       const code = generateRoomCode();
       const roomRef = ref(this.db, `rooms/${code}`);
@@ -285,6 +477,7 @@ export class OnlineMultiplayerService {
             ready: true,
             connected: true,
             left: false,
+            heartbeatAt: this.nowServerMs(),
             lastSeen: serverTimestamp(),
           },
         },
@@ -294,6 +487,7 @@ export class OnlineMultiplayerService {
       await withTimeout(set(roomRef, roomData));
       this.currentRoomCode = code;
       this.currentRole = 'host';
+      this._lastRoomStatus = 'waiting';
       this.saveSessionRoom(code, 'host');
       await this._bindPresence(code, 'host');
       return { ok: true, code, role: 'host', room: roomData };
@@ -311,6 +505,7 @@ export class OnlineMultiplayerService {
     if (cleanCode.length !== 6) return { ok: false, error: 'INVALID_ROOM_CODE' };
 
     try {
+      await this.ensureConnected();
       const { ref, get, runTransaction, serverTimestamp } = this.sdk.dbMod;
       const roomRef = ref(this.db, `rooms/${cleanCode}`);
       const snap = await withTimeout(get(roomRef));
@@ -325,6 +520,7 @@ export class OnlineMultiplayerService {
       if (room.players?.host?.uid === this.user.uid) {
         this.currentRoomCode = cleanCode;
         this.currentRole = 'host';
+        this._lastRoomStatus = room.status || 'waiting';
         this.saveSessionRoom(cleanCode, 'host');
         await this._bindPresence(cleanCode, 'host');
         return { ok: true, code: cleanCode, role: 'host', room, reconnected: true };
@@ -340,6 +536,7 @@ export class OnlineMultiplayerService {
         ready: true,
         connected: true,
         left: false,
+        heartbeatAt: this.nowServerMs(),
         lastSeen: serverTimestamp(),
       };
 
@@ -361,11 +558,15 @@ export class OnlineMultiplayerService {
       this.saveSessionRoom(cleanCode, 'guest');
       await this._bindPresence(cleanCode, 'guest');
       const freshSnap = await withTimeout(get(roomRef));
+      const freshRoom = freshSnap.exists()
+        ? freshSnap.val()
+        : { ...room, players: { ...(room.players || {}), guest: guestData } };
+      this._lastRoomStatus = freshRoom.status || 'waiting';
       return {
         ok: true,
         code: cleanCode,
         role: 'guest',
-        room: freshSnap.exists() ? freshSnap.val() : { ...room, players: { ...(room.players || {}), guest: guestData } },
+        room: freshRoom,
       };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
@@ -373,29 +574,35 @@ export class OnlineMultiplayerService {
     }
   }
 
+  /**
+   * Rules-compliant atomic match start:
+   * Only writes explicitly whitelisted RTDB fields (never wipes moves/roundWinners parent nodes
+   * or writes disallowed fields like forfeitedBy, preventing silent PERMISSION_DENIED rollbacks).
+   */
   async startOnlineMatch(code, { gameMode, config, questions = null, matchSeq = 1, firstPlayerIdx = 0 } = {}) {
     if (!this.db || !this.sdk || !code) return { ok: false, error: 'NOT_CONNECTED' };
     try {
+      await this.ensureConnected();
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       const patch = {
         status: 'playing',
         matchSeq,
         firstPlayerIdx: firstPlayerIdx === 1 ? 1 : 0,
-        moves: null,
-        roundWinners: null,
         rematchRequest: null,
         nextGameProposal: null,
-        forfeitedBy: null,
         startedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       };
       if (gameMode) patch.gameMode = gameMode;
-      if (config) patch.config = config;
+      if (config) patch.config = JSON.parse(JSON.stringify(config));
       patch.questions = questions ? JSON.parse(JSON.stringify(questions)) : null;
+
       await withTimeout(update(ref(this.db, `rooms/${code}`), patch));
+      this._lastRoomStatus = 'playing';
       return { ok: true };
     } catch (err) {
       if (isBusyOrLimitError(err)) return { ok: false, busy: true, error: 'ROOMS_BUSY' };
-      return { ok: false, error: err?.message || 'START_FAILED' };
+      return { ok: false, error: err?.code || err?.message || 'START_FAILED' };
     }
   }
 
@@ -403,6 +610,7 @@ export class OnlineMultiplayerService {
   async claimQuizRound(code, matchSeq, roundIdx, playerIndex) {
     if (!this.db || !this.sdk || !code) return { ok: false, won: false };
     try {
+      if (!this._isSocketConnected) await this.ensureConnected();
       const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
       const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundIdx}`);
       const txRes = await withTimeout(
@@ -428,6 +636,7 @@ export class OnlineMultiplayerService {
   async requestRematch(code) {
     if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
     try {
+      await this.ensureConnected();
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       await withTimeout(
         update(ref(this.db, `rooms/${code}`), {
@@ -448,6 +657,7 @@ export class OnlineMultiplayerService {
   async respondRematch(code, accepted) {
     if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
     try {
+      await this.ensureConnected();
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       await withTimeout(
         update(ref(this.db, `rooms/${code}/rematchRequest`), {
@@ -465,6 +675,7 @@ export class OnlineMultiplayerService {
   async proposeNextGame(code, gameMode, config) {
     if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
     try {
+      await this.ensureConnected();
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       await withTimeout(
         update(ref(this.db, `rooms/${code}`), {
@@ -487,6 +698,7 @@ export class OnlineMultiplayerService {
   async respondNextGame(code, accepted) {
     if (!this.db || !this.sdk || !code || !this.currentRole) return { ok: false };
     try {
+      await this.ensureConnected();
       const { ref, update, serverTimestamp } = this.sdk.dbMod;
       await withTimeout(
         update(ref(this.db, `rooms/${code}/nextGameProposal`), {
@@ -505,12 +717,17 @@ export class OnlineMultiplayerService {
     if (!this.db || !this.sdk || !code || !disconnectedRole) return { ok: false };
     try {
       const { ref, update } = this.sdk.dbMod;
-      await withTimeout(
-        update(ref(this.db, `rooms/${code}`), {
-          forfeitedBy: disconnectedRole,
-          status: 'ended',
-        })
-      );
+      try {
+        await withTimeout(
+          update(ref(this.db, `rooms/${code}`), {
+            forfeitedBy: disconnectedRole,
+            status: 'ended',
+          })
+        );
+      } catch {
+        // Fallback if RTDB rules don't allow forfeitedBy child write
+        await withTimeout(update(ref(this.db, `rooms/${code}`), { status: 'ended' }));
+      }
       return { ok: true };
     } catch {
       return { ok: false };
@@ -519,6 +736,7 @@ export class OnlineMultiplayerService {
 
   async leaveRoom({ forfeitActiveMatch = false } = {}) {
     this._stopHeartbeat();
+    this._stopLobbySafetyPoll();
     const code = this.currentRoomCode;
     const role = this.currentRole;
     if (this._unsubRoom) {
@@ -529,24 +747,33 @@ export class OnlineMultiplayerService {
       try { this._unsubConn(); } catch {}
       this._unsubConn = null;
     }
+    if (this._unsubOffset) {
+      try { this._unsubOffset(); } catch {}
+      this._unsubOffset = null;
+    }
+    this._roomCallback = null;
     this.currentRoomCode = null;
     this.currentRole = null;
+    this._lastRoomStatus = null;
     this.clearSessionRoom();
 
     if (code && role && this.db && this.sdk) {
       try {
         const { ref, update, onDisconnect, serverTimestamp } = this.sdk.dbMod;
         try { await onDisconnect(ref(this.db, `rooms/${code}/players/${role}`)).cancel(); } catch {}
-        const patch = {
-          [`players/${role}/connected`]: false,
-          [`players/${role}/left`]: true,
-          [`players/${role}/lastSeen`]: serverTimestamp(),
+        const playerPatch = {
+          connected: false,
+          left: true,
+          lastSeen: serverTimestamp(),
         };
+        await update(ref(this.db, `rooms/${code}/players/${role}`), playerPatch);
         if (forfeitActiveMatch) {
-          patch.forfeitedBy = role;
-          patch.status = 'ended';
+          try {
+            await update(ref(this.db, `rooms/${code}`), { forfeitedBy: role, status: 'ended' });
+          } catch {
+            await update(ref(this.db, `rooms/${code}`), { status: 'ended' }).catch(() => {});
+          }
         }
-        await update(ref(this.db, `rooms/${code}`), patch);
       } catch {}
     }
   }
@@ -558,24 +785,37 @@ export class OnlineMultiplayerService {
       this._unsubRoom = null;
     }
 
+    this._roomCallback = callback;
     const { ref, onValue } = this.sdk.dbMod;
     const roomRef = ref(this.db, `rooms/${code}`);
-    const unsub = onValue(roomRef, (snap) => {
-      callback(snap.exists() ? snap.val() : null);
-    });
+    const unsub = onValue(
+      roomRef,
+      (snap) => {
+        const val = snap.exists() ? snap.val() : null;
+        this._lastSnapshotAt = Date.now();
+        this._lastRoomStatus = val?.status || null;
+        callback(val);
+      },
+      () => {
+        // Silent recovery on transient listener hiccup
+      }
+    );
     this._unsubRoom = unsub;
+    this._startLobbySafetyPoll(code);
     return unsub;
   }
 
-  async submitMove(code, movePayload) {
+  async submitMove(code, movePayload, matchSeq = 1) {
     if (!this.db || !this.user) return { ok: false };
     try {
+      if (!this._isSocketConnected) await this.ensureConnected();
       const { ref, push, serverTimestamp } = this.sdk.dbMod;
       const cleanPayload = JSON.parse(JSON.stringify(movePayload));
       await withTimeout(
         push(ref(this.db, `rooms/${code}/moves`), {
           uid: this.user.uid,
           role: this.currentRole,
+          matchSeq,
           payload: cleanPayload,
           ts: serverTimestamp(),
         })

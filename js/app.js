@@ -90,6 +90,7 @@ const appState = {
     forfeitHandledSeq: -1,
     victoryModalOpen: false,
     startingMatchSeq: 0,
+    startInFlight: false,
     presenceTickId: null,
     turnFairness: { starter: 0, lastWinner: null, winStreak: 0 },
     pendingJoinCode: '',
@@ -280,30 +281,6 @@ function navigate(view) {
   }
   appState.view = view;
   document.addEventListener('pointerdown', () => soundManager.unlock(), { once: true });
-  if (typeof window !== 'undefined') {
-    window.addEventListener('offline', () => {
-      appState.networkOffline = true;
-      if (appState.online.active || onlineService.currentRoomCode) {
-        showToast('No Internet', 'Connection lost — waiting to reconnect...', 3200);
-        render();
-      }
-    });
-    window.addEventListener('online', () => {
-      appState.networkOffline = false;
-      if (appState.online.active || onlineService.currentRoomCode) {
-        soundManager.playOnlinePing();
-        showToast('Back Online!', 'Connection restored.', 2200);
-        render();
-      }
-    });
-    try {
-      const qRoom = new URLSearchParams(window.location.search).get('room');
-      if (qRoom && /^[A-Za-z0-9]{6}$/.test(qRoom.trim())) {
-        appState.online.pendingJoinCode = qRoom.trim().toUpperCase();
-        appState.view = 'online';
-      }
-    } catch {}
-  }
 
   renderChrome();
   render();
@@ -961,10 +938,11 @@ function renderBeastTacBoard() {
 async function submitOnlineMoveReliable(payload) {
   const code = onlineService.currentRoomCode;
   if (!code) return;
+  const seq = appState.online.matchSeq || 1;
   const delays = [0, 500, 1200, 2500];
   for (let i = 0; i < delays.length; i++) {
     if (delays[i] > 0) await new Promise((r) => setTimeout(r, delays[i]));
-    const res = await onlineService.submitMove(code, payload);
+    const res = await onlineService.submitMove(code, payload, seq);
     if (res?.ok) return;
   }
   showToast('Connection Unstable', 'Move sync delayed — check your internet or tap Reconnect.', 3400);
@@ -1669,6 +1647,8 @@ async function finalizeMatch(extra = {}) {
       const rem = appState.online.room?.rematchRequest;
       if (rem && rem.status === 'pending' && rem.fromRole !== appState.online.role) {
         await onlineService.respondRematch(onlineService.currentRoomCode, true);
+      } else if (rem && rem.status === 'accepted' && appState.online.role === 'host') {
+        hostStartOnlineMatch();
       } else {
         await onlineService.requestRematch(onlineService.currentRoomCode);
         showToast('Rematch Requested!', 'Waiting for opponent to accept.');
@@ -1710,6 +1690,8 @@ function exitOnlineRoom(forfeitActiveMatch = false) {
   appState.online.room = null;
   appState.online.role = null;
   appState.online.matchSeq = 0;
+  appState.online.startingMatchSeq = 0;
+  appState.online.startInFlight = false;
   appState.online.processedEmotes = new Set();
   appState.online.emotesInitialized = false;
   appState.online.prevOpponentConnected = null;
@@ -1835,20 +1817,34 @@ function startOnlineMatchLocal(room, { silentReconnect = false } = {}) {
 async function hostStartOnlineMatch(override = {}) {
   const room = appState.online.room;
   const code = onlineService.currentRoomCode;
-  if (!room || !code) return;
+  if (!room || !code || appState.online.startInFlight) return;
   const mode = override.gameMode || room.gameMode;
   const cfg = override.config || room.config || {};
   const nextSeq = (room.matchSeq || 0) + 1;
   if (appState.online.startingMatchSeq >= nextSeq) return;
   appState.online.startingMatchSeq = nextSeq;
+  appState.online.startInFlight = true;
+  if (appState.view === 'online') render();
   let questions = null;
   if (mode === GAME_MODES.MATH_BLITZ || mode === GAME_MODES.LEXI_DUEL) {
     questions = generateSyncedQuizDeck(mode, cfg.difficulty || 'medium', 30);
   }
   const firstPlayerIdx = appState.online.turnFairness?.starter === 1 ? 1 : 0;
   const res = await onlineService.startOnlineMatch(code, { gameMode: mode, config: cfg, questions, matchSeq: nextSeq, firstPlayerIdx });
+  appState.online.startInFlight = false;
   if (!res.ok) {
-    showToast('Could Not Start Match', 'Check your connection and try again.');
+    appState.online.startingMatchSeq = room.matchSeq || 0;
+    const reason = res.busy || res.error === 'ROOMS_BUSY'
+      ? 'Server busy — tap Start again in a moment.'
+      : 'Connection hiccup — tap Start again.';
+    showToast('Could Not Start Match', reason);
+    if (appState.view === 'online') render();
+    return;
+  }
+  // Server confirmed! Sync & launch cleanly in lockstep with Guest
+  const latestRoom = (await onlineService.syncRoomNow()) || appState.online.room;
+  if (latestRoom && latestRoom.status === 'playing' && (latestRoom.matchSeq || 1) > appState.online.matchSeq) {
+    startOnlineMatchLocal(latestRoom, { silentReconnect: false });
   }
 }
 
@@ -1892,10 +1888,12 @@ function handleOnlineRoomSnapshot(room) {
     }
   }
 
-  // Handle opponent voluntary forfeit during active match
+  // Handle opponent voluntary forfeit during active match (works with or without forfeitedBy RTDB field)
+  const opponentForfeited =
+    (room.forfeitedBy && room.forfeitedBy !== onlineService.currentRole) ||
+    (room.status === 'ended' && opp?.left === true);
   if (
-    room.forfeitedBy &&
-    room.forfeitedBy !== onlineService.currentRole &&
+    opponentForfeited &&
     appState.online.active &&
     appState.activeGame &&
     appState.activeGame.winner === null &&
@@ -1951,10 +1949,14 @@ function handleOnlineRoomSnapshot(room) {
     appState.online.emotesInitialized = true;
   }
 
-  // Launch match when host starts or triggers rematch / switch game
+  // Launch match when host starts or triggers rematch / switch game (never from unconfirmed optimistic local cache)
   let justReconnected = false;
-  if (room.status === 'playing' && (room.matchSeq || 1) > appState.online.matchSeq) {
-    const hasExistingProgress = Boolean((room.moves && Object.keys(room.moves).length > 0) || (room.roundWinners && Object.keys(room.roundWinners).length > 0));
+  const waitHostConfirm = onlineService.currentRole === 'host' && appState.online.startInFlight;
+  const targetSeq = room.matchSeq || 1;
+  if (!waitHostConfirm && room.status === 'playing' && targetSeq > appState.online.matchSeq) {
+    const seqMoves = room.moves ? Object.values(room.moves).filter((mv) => !mv?.matchSeq || mv.matchSeq === targetSeq) : [];
+    const seqRounds = room.roundWinners ? Object.values(room.roundWinners).filter((v) => v && v.matchSeq === targetSeq) : [];
+    const hasExistingProgress = Boolean(seqMoves.length > 0 || seqRounds.length > 0);
     justReconnected = hasExistingProgress;
     startOnlineMatchLocal(room, { silentReconnect: hasExistingProgress });
   }
@@ -1964,6 +1966,7 @@ function handleOnlineRoomSnapshot(room) {
     if (room.moves) {
       const sortedMoves = Object.entries(room.moves).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       for (const [mKey, mv] of sortedMoves) {
+        if (mv?.matchSeq && mv.matchSeq !== appState.online.matchSeq) continue;
         if (appState.online.processedMoves.has(mKey)) continue;
         appState.online.processedMoves.add(mKey);
         const p = mv?.payload;
@@ -2073,8 +2076,8 @@ function renderOnlineLobbyCard() {
 
       ${
         role === 'host'
-          ? `<button type="button" class="btn btn-primary" id="start-online-match-btn" style="width:100%;margin-bottom:10px;" ${guest && !guest.left ? '' : 'disabled'}>
-              ${guest && !guest.left ? '⚔️ Start Live Match' : 'Waiting for Friend to Join...'}
+          ? `<button type="button" class="btn btn-primary" id="start-online-match-btn" style="width:100%;margin-bottom:10px;" ${guest && !guest.left && !appState.online.startInFlight ? '' : 'disabled'}>
+              ${appState.online.startInFlight ? '⚡ Syncing & Starting...' : guest && !guest.left ? '⚔️ Start Live Match' : 'Waiting for Friend to Join...'}
             </button>`
           : host?.left
             ? `<div style="text-align:center;padding:10px;border-radius:12px;background:rgba(248,113,113,0.14);border:1px solid rgba(248,113,113,0.4);font-size:0.82rem;font-weight:800;color:#fca5a5;margin-bottom:10px;">
@@ -2595,18 +2598,24 @@ function openSettingsModal() {
 
   $('pro-share-app-btn')?.addEventListener('click', async () => {
     soundManager.playClick();
-    const shareUrl = 'https://eternity-009.github.io/Quadra-Arena/';
-    const shareText = `Play Quadra Arena with me — Tic-Tac-Toe, Dot Dash, Math Blitz & Lexi Duel! ${shareUrl}`;
+    const webUrl = 'https://eternity-009.github.io/Quadra-Arena/';
+    const apkUrl = 'https://github.com/Eternity-009/Quadra-Arena/releases/latest/download/Quadra.Arena.apk';
+    const shareText = [
+      '🎮 Play Quadra Arena with me — Tic-Tac-Toe, Dot Dash, Math Blitz & Lexi Duel!',
+      '',
+      `🌐 Play in Browser: ${webUrl}`,
+      `📲 Download Android APK: ${apkUrl}`,
+    ].join('\n');
     try {
       if (navigator.share) {
-        await navigator.share({ title: 'Quadra Arena', text: shareText, url: shareUrl });
+        await navigator.share({ title: 'Quadra Arena', text: shareText });
         return;
       }
     } catch {
       // Fall back to clipboard
     }
-    copyTextSafe(shareUrl);
-    showToast('Link Copied!', 'Share Quadra Arena with your friends.');
+    copyTextSafe(shareText);
+    showToast('Invite Copied!', 'Play in Browser + APK download links copied.');
   });
 
   $('export-data-btn')?.addEventListener('click', () => {
@@ -2897,8 +2906,11 @@ function bindViewEvents() {
     if (navigator.share) {
       try {
         await navigator.share({ title: 'Quadra Arena Match Invite', text: shareText, url: shareUrl });
+        onlineService.recoverConnection('share_return').catch(() => {});
         return;
-      } catch {}
+      } catch {
+        onlineService.recoverConnection('share_return').catch(() => {});
+      }
     }
     copyTextSafe(`${shareText}\n${shareUrl}`);
     showToast('Invite Link Copied!', 'Paste in WhatsApp or chat to invite your friend.');
@@ -2932,6 +2944,8 @@ function bindViewEvents() {
       appState.online.role = res.role;
       appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
       appState.online.matchSeq = 0;
+      appState.online.startingMatchSeq = 0;
+      appState.online.startInFlight = false;
       subscribeToActiveRoom(res.code);
       showToast('Reconnected!', `Back inside room ${res.code}`);
     } else {
@@ -2983,6 +2997,8 @@ function bindViewEvents() {
       appState.online.role = 'host';
       appState.online.myPlayerIdx = 0;
       appState.online.matchSeq = 0;
+      appState.online.startingMatchSeq = 0;
+      appState.online.startInFlight = false;
       subscribeToActiveRoom(res.code);
       copyTextSafe(res.code);
       showToast('Room Created!', `Code ${res.code} copied — share with your friend.`);
@@ -3005,6 +3021,8 @@ function bindViewEvents() {
       appState.online.role = res.role;
       appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
       appState.online.matchSeq = 0;
+      appState.online.startingMatchSeq = 0;
+      appState.online.startInFlight = false;
       subscribeToActiveRoom(res.code);
       showToast('Joined Room!', `Connected to ${res.code}`);
     } else if (res.busy || res.error === 'ROOMS_BUSY') {
@@ -3088,8 +3106,88 @@ async function initApp() {
   });
   $('top-settings-btn')?.addEventListener('click', () => { soundManager.playPop(); openSettingsModal(); });
 
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', () => {
+      appState.networkOffline = true;
+      if (appState.online.active || onlineService.currentRoomCode) {
+        showToast('No Internet', 'Connection lost — waiting to reconnect...', 3200);
+        render();
+      }
+    });
+    window.addEventListener('online', () => {
+      appState.networkOffline = false;
+      if (appState.online.active || onlineService.currentRoomCode) {
+        soundManager.playOnlinePing();
+        onlineService.recoverConnection('online').catch(() => {});
+        showToast('Back Online!', 'Connection restored.', 2200);
+        render();
+      }
+    });
+
+    // 1-tap WhatsApp/Invite link auto-join (?room=XXXXXX) + clean URL immediately
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qRoom = params.get('room');
+      if (qRoom && /^[A-Za-z0-9]{6}$/.test(qRoom.trim())) {
+        const cleanCode = qRoom.trim().toUpperCase();
+        appState.online.pendingJoinCode = cleanCode;
+        appState.view = 'online';
+        try {
+          window.history.replaceState({}, '', window.location.pathname + (window.location.hash || ''));
+        } catch {}
+        renderChrome();
+        render();
+        showToast('Joining Room...', `Connecting to ${cleanCode}`, 2200);
+        onlineService.joinRoom({ code: cleanCode, guestProfile: profileManager.profile }).then((res) => {
+          if (res.ok) {
+            appState.online.room = res.room;
+            appState.online.role = res.role;
+            appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
+            appState.online.matchSeq = 0;
+            appState.online.startingMatchSeq = 0;
+            appState.online.startInFlight = false;
+            subscribeToActiveRoom(res.code);
+            showToast('Joined Room!', `Connected to ${res.code}`);
+          } else {
+            showToast('Room Not Ready', 'Tap Join Room to retry or check the code.');
+          }
+          render();
+        }).catch(() => {});
+        if ('serviceWorker' in navigator) {
+          window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+        }
+        return;
+      }
+    } catch {}
+  }
+
   renderChrome();
   render();
+
+  // Auto-restore active online room if Android/HyperOS reloaded the app while switching to WhatsApp (< 15 min)
+  try {
+    const saved = onlineService.getSavedSessionRoom();
+    if (saved?.code && Date.now() - (saved.ts || 0) < 15 * 60 * 1000 && navigator.onLine !== false) {
+      onlineService.joinRoom({ code: saved.code, guestProfile: profileManager.profile }).then((res) => {
+        if (res.ok) {
+          appState.view = 'online';
+          appState.online.room = res.room;
+          appState.online.role = res.role;
+          appState.online.myPlayerIdx = res.role === 'host' ? 0 : 1;
+          appState.online.matchSeq = 0;
+          appState.online.startingMatchSeq = 0;
+          appState.online.startInFlight = false;
+          subscribeToActiveRoom(res.code);
+          showToast('Session Restored!', `Back in room ${res.code}`);
+          renderChrome();
+          render();
+        } else if (res.error === 'ROOM_NOT_FOUND' || res.error === 'ROOM_EXPIRED') {
+          onlineService.clearSessionRoom();
+        }
+      }).catch(() => {});
+    }
+  } catch {}
+
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
   }
