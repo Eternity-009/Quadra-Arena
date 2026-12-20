@@ -286,6 +286,9 @@ export class MathBlitzGame {
 
   appendDigit(playerIndex, digit, nowMs = Date.now()) {
     if (!this._isValidPlayer(playerIndex)) return { accepted: false, reason: 'Invalid player' };
+    if (typeof digit !== 'number' || !Number.isInteger(digit) || digit < 0 || digit > 9) {
+      return { accepted: false, reason: 'Invalid digit' };
+    }
     if (this.winner !== null || this.isPlayerLocked(playerIndex, nowMs)) {
       return { accepted: false, locked: true };
     }
