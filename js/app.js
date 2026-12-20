@@ -63,6 +63,7 @@ const appState = {
   meaningBanner: null,
   mathReveal: null,
   pendingWinnerFinalize: false,
+  lastAnimatedBtKey: '',
   matchStartTime: 0,
   turnFairness: { starter: 0, lastWinner: null, winStreak: 0 },
   onlineTab: 'rooms',
@@ -82,6 +83,9 @@ const appState = {
     quizDeck: [],
     quizRoundIdx: 0,
     quizRoundSolved: new Set(),
+    quizRoundWinners: new Map(),
+    quizRevealedRounds: new Set(),
+    quizClaimInFlightRound: null,
     createGame: GAME_MODES.TIC_TAC_TOE,
     createTttVariant: 'classic',
     createDotDash: '5x4',
@@ -185,12 +189,13 @@ function cleanupActiveMatch() {
   appState.pendingWinnerFinalize = false;
 }
 
-const SPLIT_TAP_COOLDOWN_MS = 110;
-function acquireSplitPlayerLock(playerIdx) {
+const SPLIT_TAP_COOLDOWN_MS = 80;
+const SPLIT_NUMPAD_COOLDOWN_MS = 40;
+function acquireSplitPlayerLock(playerIdx, cooldownMs = SPLIT_TAP_COOLDOWN_MS) {
   const key = playerIdx === 1 ? 'p2' : 'p1';
   const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
   if (now < appState.playerTapLockUntil[key]) return false;
-  appState.playerTapLockUntil[key] = now + SPLIT_TAP_COOLDOWN_MS;
+  appState.playerTapLockUntil[key] = now + cooldownMs;
   return true;
 }
 
@@ -651,6 +656,7 @@ function startMatch(mode, isOnline = false, { skipSplash = false, firstPlayerIdx
   }
   appState.selectedGame = mode;
   appState.view = 'play';
+  appState.lastAnimatedBtKey = '';
   appState.matchStartTime = Date.now();
 
   const cfg = appState.matchConfig;
@@ -778,13 +784,10 @@ function handleBoardTimeout() {
 
 function nextUnsolvedOnlineRoundIdx() {
   const deckLen = appState.online.quizDeck.length || 1;
-  let nextIdx = (appState.online.quizRoundIdx + 1) % deckLen;
-  let guard = 0;
-  while (appState.online.quizRoundSolved.has(nextIdx) && guard < deckLen) {
-    nextIdx = (nextIdx + 1) % deckLen;
-    guard++;
+  for (let i = 0; i < deckLen; i++) {
+    if (!appState.online.quizRoundWinners.has(i)) return i;
   }
-  return nextIdx;
+  return 0;
 }
 
 function advanceLexiRoundNow() {
@@ -946,7 +949,7 @@ function renderPlayView() {
             const pres = getOpponentPresence(onlineRoom);
             return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span style="font-size:0.74rem;font-weight:900;padding:4px 10px;border-radius:999px;background:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)'};color:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? '#4ade80' : 'var(--text-secondary)'};">
+                <span id="live-turn-status-pill" style="font-size:0.74rem;font-weight:900;padding:4px 10px;border-radius:999px;transition:background-color 0.2s ease, color 0.2s ease;background:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)'};color:${isSplitQuiz || game.currentPlayer === appState.online.myPlayerIdx ? '#4ade80' : 'var(--text-secondary)'};">
                   ${game.winner !== null ? '🏆 Match Complete' : isSplitQuiz ? '⚡ Live Race · First to ' + game.targetScore : game.currentPlayer === appState.online.myPlayerIdx ? '✨ Your Turn!' : "⏳ Opponent's Turn..."}
                 </span>
                 ${pres ? `<span class="presence-pill" id="live-opp-presence-pill"><span class="presence-dot ${pres.status}"></span>${escapeHtml(pres.label)}</span>` : ''}
@@ -1019,7 +1022,10 @@ function renderBeastTacBoard() {
         : (val !== null ? `ttt-owned ${ownerCls}` : '');
       const isWin = winSet.has(idx) ? 'win-cell' : '';
       const isVanish = vanishIdx === idx ? 'vanishing' : '';
-      const isNew = game.lastMove === idx ? 'pop-in' : '';
+      const moveKey = game.lastMove === idx ? `${appState.online.matchSeq || 0}:${game.moveCount || game.board.filter((x) => x !== null).length}:${idx}:${val}` : '';
+      const shouldPop = Boolean(moveKey && appState.lastAnimatedBtKey !== moveKey);
+      if (shouldPop) appState.lastAnimatedBtKey = moveKey;
+      const isNew = shouldPop ? 'pop-in' : '';
       const content =
         val === null ? ''
         : neonMode ? renderNeonXOHTML(val, { size: 64, className: isNew })
@@ -1029,7 +1035,7 @@ function renderBeastTacBoard() {
         ? `<span class="ttt-cell-badge ${ownerCls}" aria-hidden="true">${markLabel}</span>`
         : '';
       const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1) || (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
-      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}</button>`;
+      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" data-cell-val="${val === null ? '' : val}" data-cell-vanish="${isVanish ? '1' : '0'}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}</button>`;
     })
     .join('');
 
@@ -1056,6 +1062,116 @@ async function submitOnlineMoveReliable(payload) {
   showToast('Connection Unstable', 'Move sync delayed — check your internet or tap Reconnect.', 3400);
 }
 
+function patchBeastTacBoardDOM() {
+  const grid = document.querySelector('.beast-grid');
+  const wrap = document.querySelector('.beast-board-wrap');
+  const game = appState.activeGame;
+  if (!grid || !wrap || !game || !Array.isArray(game.board)) return false;
+
+  const cfg = appState.matchConfig;
+  const p = profileManager.profile;
+  const winSet = new Set(game.winLine || []);
+  const vanishIdx = game.getNextVanishingIndex(game.currentPlayer);
+  const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
+  const neonMode = isNeonXOTheme();
+  const { p1Mascot, p2Mascot } = getMatchPlayerMascots();
+
+  for (let idx = 0; idx < 9; idx++) {
+    const cell = grid.querySelector(`[data-bt-cell="${idx}"]`);
+    if (!cell) return false;
+    const val = game.board[idx];
+    const valStr = val === null ? '' : String(val);
+    const prevValStr = cell.dataset.cellVal ?? '';
+    const isMine = val !== null && val === myIdx;
+    const isOpp = val !== null && val !== myIdx;
+    const ownerCls = isMine ? 'owner-you' : isOpp ? 'owner-opp' : '';
+    const isWin = winSet.has(idx);
+    const isVanish = vanishIdx === idx;
+    const disabled =
+      val !== null ||
+      game.winner !== null ||
+      (cfg.vsAI && game.currentPlayer === 1) ||
+      (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
+
+    cell.disabled = disabled;
+    cell.classList.toggle('ttt-owned', !neonMode && val !== null);
+    cell.classList.toggle('owner-you', !neonMode && isMine);
+    cell.classList.toggle('owner-opp', !neonMode && isOpp);
+    cell.classList.toggle('neon-xo-cell', neonMode && val !== null);
+    cell.classList.toggle('xo-p1', neonMode && val === 0);
+    cell.classList.toggle('xo-p2', neonMode && val === 1);
+    cell.classList.toggle('win-cell', isWin);
+    cell.classList.toggle('vanishing', isVanish);
+
+    // Only touch inner avatar DOM if the piece in this cell actually changed (zero flicker on existing pieces!)
+    if (prevValStr !== valStr) {
+      cell.dataset.cellVal = valStr;
+      if (val === null) {
+        cell.innerHTML = '';
+      } else {
+        const markLabel = val === 0 ? 'X' : 'O';
+        const moveKey = `${appState.online.matchSeq || 0}:${game.moveCount || game.board.filter((x) => x !== null).length}:${idx}:${val}`;
+        const shouldPop = game.lastMove === idx && appState.lastAnimatedBtKey !== moveKey;
+        if (shouldPop) appState.lastAnimatedBtKey = moveKey;
+        const popCls = shouldPop ? 'pop-in' : '';
+        const content = neonMode
+          ? renderNeonXOHTML(val, { size: 64, className: popCls })
+          : val === 0
+            ? renderMascotHTML(p1Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: popCls })
+            : renderMascotHTML(p2Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: popCls });
+        const badgeHtml = !neonMode ? `<span class="ttt-cell-badge ${ownerCls}" aria-hidden="true">${markLabel}</span>` : '';
+        cell.innerHTML = `${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}${badgeHtml}`;
+      }
+      cell.dataset.cellVanish = isVanish ? '1' : '0';
+    } else {
+      // Piece unchanged — only toggle the small vanish badge without touching the avatar!
+      const prevVanish = cell.dataset.cellVanish === '1';
+      if (prevVanish !== isVanish) {
+        cell.dataset.cellVanish = isVanish ? '1' : '0';
+        const existingBadge = cell.querySelector('.vanish-badge');
+        if (isVanish && !existingBadge) {
+          const span = document.createElement('span');
+          span.className = 'vanish-badge';
+          span.textContent = 'Next';
+          cell.prepend(span);
+        } else if (!isVanish && existingBadge) {
+          existingBadge.remove();
+        }
+      }
+    }
+  }
+
+  // Update active turn highlights in HUD + board stage without rebuilding header
+  const isP1Turn = game.winner === null && game.currentPlayer === 0;
+  const isP2Turn = game.winner === null && game.currentPlayer === 1;
+  document.querySelector('[data-player-badge="0"]')?.classList.toggle('active-p1', isP1Turn);
+  document.querySelector('[data-player-badge="1"]')?.classList.toggle('active-p2', isP2Turn);
+  const stage = document.querySelector('.board-stage');
+  if (stage) {
+    stage.classList.toggle('turn-p1', isP1Turn);
+    stage.classList.toggle('turn-p2', isP2Turn);
+  }
+  const turnPill = $('live-turn-status-pill');
+  if (turnPill && appState.online.active) {
+    const isMyTurn = game.currentPlayer === appState.online.myPlayerIdx;
+    turnPill.textContent = game.winner !== null ? '🏆 Match Complete' : isMyTurn ? '✨ Your Turn!' : "⏳ Opponent's Turn...";
+    turnPill.style.background = isMyTurn ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.14)';
+    turnPill.style.color = isMyTurn ? '#4ade80' : 'var(--text-secondary)';
+  }
+
+  // Draw win line smoothly if game just ended
+  if (game.winLine && !wrap.querySelector('.win-line-svg')) {
+    const coords = (i) => ({ x: (i % 3) * 100 + 50, y: Math.floor(i / 3) * 100 + 50 });
+    const start = coords(game.winLine[0]);
+    const end = coords(game.winLine[2]);
+    wrap.insertAdjacentHTML(
+      'beforeend',
+      `<svg class="win-line-svg" viewBox="0 0 300 300"><line class="win-line-path" x1="${start.x}" y1="${start.y}" x2="${end.x}" y2="${end.y}"/></svg>`
+    );
+  }
+  return true;
+}
+
 function handleBeastTacCell(index, bypassLock = false, fromRemote = false, silentReplay = false) {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
@@ -1072,7 +1188,7 @@ function handleBeastTacCell(index, bypassLock = false, fromRemote = false, silen
   if (!silentReplay) {
     soundManager.playPlace(res.player);
     if (!fromRemote) fx.haptic(12);
-    render();
+    if (!patchBeastTacBoardDOM()) render();
   }
   if (res.winner !== null && !silentReplay) return finalizeMatch();
   if (appState.activeTimer) appState.activeTimer.resetMoveTimer();
@@ -1274,7 +1390,8 @@ function renderMathControlsForPlayer(playerIdx) {
   const game = appState.activeGame;
   const q = game.currentQuestion;
   const locked = game.isPlayerLocked(playerIdx);
-  const disabled = locked || game.winner !== null || Boolean(appState.quizAdvanceId);
+  const claimPending = appState.online.active && appState.online.quizClaimInFlightRound === appState.online.quizRoundIdx;
+  const disabled = locked || claimPending || game.winner !== null || Boolean(appState.quizAdvanceId);
 
   if (game.isNumpadMode()) {
     const typed = game.typed[playerIdx] || '';
@@ -1307,7 +1424,7 @@ function renderMathRevealHtml() {
           <span class="meaning-pos">${escapeHtml(r.category || 'Math Blitz')}</span>
           <span class="meaning-upgrade-pill" style="margin-left:8px;">✓ ${escapeHtml(who)}</span>
         </div>
-        ${isOnline ? `<span class="meaning-pos">Syncing…</span>` : `<button type="button" class="btn btn-primary btn-sm" data-math-next="true">${escapeHtml(t('next'))}</button>`}
+        ${isOnline ? `<span class="meaning-pos">${appState.pendingWinnerFinalize ? 'Match Over!' : 'Next round…'}</span>` : `<button type="button" class="btn btn-primary btn-sm" data-math-next="true">${escapeHtml(t('next'))}</button>`}
       </div>
       <div style="font-size:clamp(1.35rem,5vw,1.9rem);font-weight:900;text-align:center;padding:12px 6px;letter-spacing:0.02em;">
         ${escapeHtml(r.prompt)} = <span style="color:var(--accent-gold);">${escapeHtml(r.answer)}</span>
@@ -1388,16 +1505,31 @@ function processMathResult(res, playerIdxFallback = 0) {
   if (appState.online.active) {
     if (res.correct) {
       const game = appState.activeGame;
-      // Undo local score increment — authoritative Firebase transaction decides round winner cleanly
-      game.scores[res.playerIndex] = Math.max(0, game.scores[res.playerIndex] - 1);
-      game.winner = null;
+      // Never mutate score locally — Firebase server transaction is the single source of truth
+      recomputeOnlineQuizScores(game);
       const roundIdx = appState.online.quizRoundIdx;
       const matchSeq = appState.online.matchSeq || 1;
+      if (appState.online.quizRoundWinners.has(roundIdx) || appState.online.quizClaimInFlightRound === roundIdx) {
+        return;
+      }
+      appState.online.quizClaimInFlightRound = roundIdx;
+      setOnlineQuizButtonsPending(pIdx, true);
       onlineService.claimQuizRound(onlineService.currentRoomCode, matchSeq, roundIdx, appState.online.myPlayerIdx).then((tx) => {
-        if (tx?.ok && tx.winner && typeof tx.winner.playerIndex === 'number') {
-          applyOnlineQuizWin(roundIdx, tx.winner.playerIndex);
+        if (!appState.online.active || (appState.online.matchSeq || 1) !== matchSeq) return;
+        if (appState.online.quizClaimInFlightRound === roundIdx) {
+          appState.online.quizClaimInFlightRound = null;
         }
-      }).catch(() => {});
+        if (tx?.ok && tx.winner && tx.winner.matchSeq === matchSeq && (tx.winner.playerIndex === 0 || tx.winner.playerIndex === 1)) {
+          syncOnlineQuizRoundWinners([[roundIdx, tx.winner]]);
+        } else if (!appState.online.quizRoundWinners.has(roundIdx)) {
+          setOnlineQuizButtonsPending(pIdx, false);
+        }
+      }).catch(() => {
+        if (appState.online.quizClaimInFlightRound === roundIdx) {
+          appState.online.quizClaimInFlightRound = null;
+          setOnlineQuizButtonsPending(pIdx, false);
+        }
+      });
     } else {
       soundManager.playErrorBuzz();
       fx.haptic([24, 30, 24]);
@@ -1446,7 +1578,7 @@ function renderMeaningBannerHtml() {
           <span class="meaning-pos">${escapeHtml(m.pos)}</span>
           ${m.everyday ? `<span class="meaning-upgrade-pill" style="margin-left:8px;">Instead of "${escapeHtml(m.everyday)}"</span>` : ''}
         </div>
-        ${appState.online.active ? `<span class="meaning-pos">Syncing…</span>` : `<button type="button" class="btn btn-primary btn-sm" data-lexi-next="true">${escapeHtml(t('next'))}</button>`}
+        ${appState.online.active ? `<span class="meaning-pos">${appState.pendingWinnerFinalize ? 'Match Over!' : 'Next round…'}</span>` : `<button type="button" class="btn btn-primary btn-sm" data-lexi-next="true">${escapeHtml(t('next'))}</button>`}
       </div>
       <p class="meaning-def">${escapeHtml(m.meaning)}</p>
       ${m.hindi ? `<div class="meaning-hindi">${escapeHtml(t('hindi_label'))}: ${escapeHtml(m.hindi)}</div>` : ''}
@@ -1462,7 +1594,8 @@ function renderMeaningBannerHtml() {
 function renderLexiOptionsForPlayer(playerIdx) {
   const game = appState.activeGame;
   const q = game.currentQuestion;
-  const disabled = game.isPlayerLocked(playerIdx) || game.winner !== null || Boolean(appState.quizAdvanceId);
+  const claimPending = appState.online.active && appState.online.quizClaimInFlightRound === appState.online.quizRoundIdx;
+  const disabled = game.isPlayerLocked(playerIdx) || claimPending || game.winner !== null || Boolean(appState.quizAdvanceId);
   return `<div class="mcq-grid">${q.options.map((opt) => `<button type="button" class="mcq-btn" style="font-size:0.92rem;" data-lexi-opt="${escapeHtml(opt)}" data-player="${playerIdx}" ${disabled ? 'disabled' : ''}>${escapeHtml(opt)}</button>`).join('')}</div>`;
 }
 
@@ -1515,15 +1648,30 @@ function handleLexiChoice(playerIdx, chosenOpt) {
 
   if (appState.online.active) {
     if (res.correct) {
-      game.scores[playerIdx] = Math.max(0, game.scores[playerIdx] - 1);
-      game.winner = null;
+      recomputeOnlineQuizScores(game);
       const roundIdx = appState.online.quizRoundIdx;
       const matchSeq = appState.online.matchSeq || 1;
+      if (appState.online.quizRoundWinners.has(roundIdx) || appState.online.quizClaimInFlightRound === roundIdx) {
+        return;
+      }
+      appState.online.quizClaimInFlightRound = roundIdx;
+      setOnlineQuizButtonsPending(playerIdx, true);
       onlineService.claimQuizRound(onlineService.currentRoomCode, matchSeq, roundIdx, appState.online.myPlayerIdx).then((tx) => {
-        if (tx?.ok && tx.winner && typeof tx.winner.playerIndex === 'number') {
-          applyOnlineQuizWin(roundIdx, tx.winner.playerIndex);
+        if (!appState.online.active || (appState.online.matchSeq || 1) !== matchSeq) return;
+        if (appState.online.quizClaimInFlightRound === roundIdx) {
+          appState.online.quizClaimInFlightRound = null;
         }
-      }).catch(() => {});
+        if (tx?.ok && tx.winner && tx.winner.matchSeq === matchSeq && (tx.winner.playerIndex === 0 || tx.winner.playerIndex === 1)) {
+          syncOnlineQuizRoundWinners([[roundIdx, tx.winner]]);
+        } else if (!appState.online.quizRoundWinners.has(roundIdx)) {
+          setOnlineQuizButtonsPending(playerIdx, false);
+        }
+      }).catch(() => {
+        if (appState.online.quizClaimInFlightRound === roundIdx) {
+          appState.online.quizClaimInFlightRound = null;
+          setOnlineQuizButtonsPending(playerIdx, false);
+        }
+      });
     } else {
       soundManager.playErrorBuzz();
       fx.haptic([24, 30, 24]);
@@ -1858,6 +2006,9 @@ function resetOnlineMatchTracking() {
   appState.online.quizDeck = [];
   appState.online.quizRoundIdx = 0;
   appState.online.quizRoundSolved = new Set();
+  appState.online.quizRoundWinners = new Map();
+  appState.online.quizRevealedRounds = new Set();
+  appState.online.quizClaimInFlightRound = null;
 }
 
 function exitOnlineRoom(forfeitActiveMatch = false) {
@@ -1890,46 +2041,98 @@ function generateSyncedQuizDeck(mode, difficulty, count = 30) {
   return deck;
 }
 
-function applyOnlineQuizWin(roundIdx, winnerIdx, silentReplay = false) {
-  const game = appState.activeGame;
-  if (!game || game.winner !== null) return;
-  if (appState.online.quizRoundSolved.has(roundIdx)) return;
-  appState.online.quizRoundSolved.add(roundIdx);
-  if (!silentReplay && appState.quizAdvanceId) {
-    clearTimeout(appState.quizAdvanceId);
-    appState.quizAdvanceId = null;
-  }
-  appState.online.quizRoundIdx = Math.max(appState.online.quizRoundIdx, roundIdx);
+function setOnlineQuizButtonsPending(playerIdx, pending) {
+  const half = document.querySelector(`[data-split-half="${playerIdx}"]`);
+  if (!half) return;
+  half.querySelectorAll('button[data-math-opt], button[data-lexi-opt], button[data-math-digit], button[data-math-back], button[data-math-clear]').forEach((btn) => {
+    btn.disabled = Boolean(pending || appState.activeGame?.isPlayerLocked(playerIdx) || appState.activeGame?.winner !== null || Boolean(appState.quizAdvanceId));
+  });
+}
 
-  game.scores[winnerIdx] = (game.scores[winnerIdx] || 0) + 1;
-  if (game.scores[winnerIdx] >= game.targetScore) {
-    game.winner = winnerIdx;
+function recomputeOnlineQuizScores(game) {
+  if (!game) return;
+  const scores = [0, 0];
+  let winner = null;
+  const sorted = [...appState.online.quizRoundWinners.entries()].sort(([a], [b]) => a - b);
+  for (const [, wIdx] of sorted) {
+    if (winner !== null) break;
+    if (wIdx !== 0 && wIdx !== 1) continue;
+    scores[wIdx] += 1;
+    if (scores[wIdx] >= game.targetScore) {
+      winner = wIdx;
+    }
   }
+  game.scores[0] = scores[0];
+  game.scores[1] = scores[1];
+  game.winner = winner;
+}
+
+function syncOnlineQuizRoundWinners(entries, { silentReplay = false } = {}) {
+  const game = appState.activeGame;
+  if (!game || !Array.isArray(entries) || entries.length === 0) return false;
+
+  let changed = false;
+  let latestChangedRound = null;
+  let latestChangedWinner = null;
+
+  const sorted = [...entries]
+    .filter(([idx, v]) => Number.isFinite(idx) && v && (v.playerIndex === 0 || v.playerIndex === 1))
+    .sort(([a], [b]) => a - b);
+
+  for (const [roundIdx, winObj] of sorted) {
+    const prevWinner = appState.online.quizRoundWinners.get(roundIdx);
+    if (prevWinner !== winObj.playerIndex) {
+      appState.online.quizRoundWinners.set(roundIdx, winObj.playerIndex);
+      appState.online.quizRoundSolved.add(roundIdx);
+      changed = true;
+      latestChangedRound = roundIdx;
+      latestChangedWinner = winObj.playerIndex;
+    }
+  }
+
+  if (!changed) return false;
+
+  if (appState.online.quizClaimInFlightRound !== null && appState.online.quizRoundWinners.has(appState.online.quizClaimInFlightRound)) {
+    appState.online.quizClaimInFlightRound = null;
+  }
+
+  recomputeOnlineQuizScores(game);
 
   if (silentReplay) {
-    appState.online.quizRoundIdx = Math.max(appState.online.quizRoundIdx, roundIdx + 1);
+    appState.online.quizRoundIdx = nextUnsolvedOnlineRoundIdx();
     const nextQ = appState.online.quizDeck[appState.online.quizRoundIdx];
     if (nextQ) {
       game.currentQuestion = nextQ;
       game.round = appState.online.quizRoundIdx + 1;
     }
-    return;
+    return true;
   }
 
-  const isMe = winnerIdx === appState.online.myPlayerIdx;
-  if (isMe) {
-    soundManager.playBoxCapture();
-    fx.haptic(18);
-    fx.burst(undefined, undefined, '#4ade80', 18);
-    fx.popText('+1 POINT!', '#4ade80');
-  } else {
-    soundManager.playLose();
-    fx.popText('OPPONENT +1', '#fb7185');
+  if (latestChangedRound === null || latestChangedWinner === null) return true;
+
+  if (appState.quizAdvanceId) {
+    clearTimeout(appState.quizAdvanceId);
+    appState.quizAdvanceId = null;
+  }
+  appState.online.quizRoundIdx = latestChangedRound;
+
+  const isMe = latestChangedWinner === appState.online.myPlayerIdx;
+  if (!appState.online.quizRevealedRounds.has(latestChangedRound)) {
+    appState.online.quizRevealedRounds.add(latestChangedRound);
+    if (isMe) {
+      soundManager.playBoxCapture();
+      fx.haptic(18);
+      fx.burst(undefined, undefined, '#4ade80', 18);
+      fx.popText('+1 POINT!', '#4ade80');
+    } else {
+      soundManager.playLose();
+      fx.popText('OPPONENT +1', '#fb7185');
+    }
   }
 
-  const q = appState.online.quizDeck[roundIdx] || game.currentQuestion;
+  const q = appState.online.quizDeck[latestChangedRound] || game.currentQuestion;
   const room = appState.online.room;
-  const winnerName = winnerIdx === 0
+  const winnerName = latestChangedWinner === 0
     ? (room?.players?.host?.displayName || 'Host')
     : (room?.players?.guest?.displayName || 'Guest');
 
@@ -1938,17 +2141,25 @@ function applyOnlineQuizWin(roundIdx, winnerIdx, silentReplay = false) {
       prompt: q.prompt,
       answer: q.answer,
       category: `${winnerName} +1`,
-      winner: winnerIdx,
+      winner: latestChangedWinner,
     };
     appState.pendingWinnerFinalize = game.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 3600);
+    appState.quizAdvanceId = setTimeout(() => advanceMathRoundNow(), 2400);
   } else if (appState.selectedGame === GAME_MODES.LEXI_DUEL) {
     appState.meaningBanner = q.entry || null;
     appState.pendingWinnerFinalize = game.winner !== null;
     render();
-    appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), 7000);
+    appState.quizAdvanceId = setTimeout(() => advanceLexiRoundNow(), 5200);
   }
+  return true;
+}
+
+function applyOnlineQuizWin(roundIdx, winnerIdx, silentReplay = false) {
+  return syncOnlineQuizRoundWinners(
+    [[roundIdx, { matchSeq: appState.online.matchSeq || 1, roundIdx, playerIndex: winnerIdx }]],
+    { silentReplay }
+  );
 }
 
 function startOnlineMatchLocal(room, { silentReconnect = false } = {}) {
@@ -2166,25 +2377,43 @@ function handleOnlineRoomSnapshot(room) {
       }
     }
 
-    // Apply authoritative atomic quiz roundWinners (v3.0.0)
+    // Apply authoritative atomic quiz roundWinners (server-reconciled, zero score drift)
+    let quizStateChanged = false;
     if (room.roundWinners) {
       const entries = Object.entries(room.roundWinners)
         .map(([k, v]) => [Number(k), v])
         .filter(([idx, v]) => Number.isFinite(idx) && v && v.matchSeq === appState.online.matchSeq)
         .sort(([a], [b]) => a - b);
-      for (const [roundIdx, winObj] of entries) {
-        if (!appState.online.quizRoundSolved.has(roundIdx)) {
-          applyOnlineQuizWin(roundIdx, winObj.playerIndex, justReconnected);
-        }
-      }
+      quizStateChanged = syncOnlineQuizRoundWinners(entries, { silentReplay: justReconnected });
       if (justReconnected) {
         render();
         if (appState.activeGame && appState.activeGame.winner !== null) finalizeMatch();
       }
     }
+
+    if (appState.online.victoryModalOpen) refreshVictoryHandshakeSlot();
+    const prevOpp = prevRoom?.players?.[oppRole];
+    const oppPresenceChanged = Boolean(
+      opp && (
+        Boolean(opp.left) !== Boolean(prevOpp?.left) ||
+        (opp.connected !== false) !== (prevOpp?.connected !== false)
+      )
+    );
+    const mascotChanged = Boolean(
+      (room.players?.host?.mascotId && room.players.host.mascotId !== prevRoom?.players?.host?.mascotId) ||
+      (room.players?.guest?.mascotId && room.players.guest.mascotId !== prevRoom?.players?.guest?.mascotId)
+    );
+    if (appState.view === 'play' && appState.online.active && !appState.online.victoryModalOpen) {
+      if (oppPresenceChanged) updateLivePresencePill();
+      // Active match views already update directly on moves/quiz events/reconnect — never destroy DOM on heartbeats or move echoes!
+      if (!justReconnected && !mascotChanged && prevRoom?.status === room.status) {
+        return;
+      }
+    }
+  } else {
+    if (appState.online.victoryModalOpen) refreshVictoryHandshakeSlot();
   }
 
-  if (appState.online.victoryModalOpen) refreshVictoryHandshakeSlot();
   if (appState.view === 'online' || (appState.view === 'play' && appState.online.active && !appState.online.victoryModalOpen)) render();
 }
 
@@ -3009,31 +3238,47 @@ function bindViewEvents() {
   main.querySelectorAll('[data-bt-cell]').forEach((c) => c.addEventListener('click', () => handleBeastTacCell(Number(c.dataset.btCell))));
   main.querySelectorAll('[data-ut-b]').forEach((c) => c.addEventListener('click', () => handleUltimateCell(Number(c.dataset.utB), Number(c.dataset.utC))));
   main.querySelectorAll('[data-dd-type]').forEach((l) => l.addEventListener('click', () => handleDotDashEdge(l.dataset.ddType, Number(l.dataset.ddR), Number(l.dataset.ddC))));
-  const bindSplitPointer = (el, playerIdx, handler) => {
-    const clearPress = () => el.classList.remove('is-pressed');
+  const splitArenaEl = main.querySelector('.split-arena');
+  if (splitArenaEl) {
+    splitArenaEl.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+  }
+  const bindSplitPointer = (el, playerIdx, handler, cooldownMs = SPLIT_TAP_COOLDOWN_MS) => {
+    let activePid = null;
+    const clearPress = (e) => {
+      if (e && activePid !== null && e.pointerId !== activePid) return;
+      activePid = null;
+      el.classList.remove('is-pressed');
+    };
     el.addEventListener('pointerdown', (e) => {
-      if (e.button && e.button !== 0) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.preventDefault();
       if (el.disabled) return;
-      if (!acquireSplitPlayerLock(playerIdx)) return;
+      if (!acquireSplitPlayerLock(playerIdx, cooldownMs)) return;
+      activePid = e.pointerId;
       el.classList.add('is-pressed');
-      setTimeout(clearPress, 120);
+      setTimeout(() => {
+        if (activePid === e.pointerId) {
+          activePid = null;
+          el.classList.remove('is-pressed');
+        }
+      }, 95);
       handler(e);
-    });
-    el.addEventListener('pointerup', clearPress);
-    el.addEventListener('pointercancel', clearPress);
+    }, { passive: false });
+    el.addEventListener('pointerup', clearPress, { passive: true });
+    el.addEventListener('pointercancel', clearPress, { passive: true });
+    el.addEventListener('pointerleave', clearPress, { passive: true });
   };
   main.querySelectorAll('[data-math-opt]').forEach((b) => {
     const pIdx = Number(b.dataset.player);
     bindSplitPointer(b, pIdx, () => {
       if (!appState.quizAdvanceId) processMathResult(appState.activeGame.submitAnswer(pIdx, Number(b.dataset.mathOpt), Date.now()), pIdx);
-    });
+    }, SPLIT_TAP_COOLDOWN_MS);
   });
   main.querySelectorAll('[data-math-digit]').forEach((b) => {
     const pIdx = Number(b.dataset.player);
     bindSplitPointer(b, pIdx, () => {
       if (!appState.quizAdvanceId) processMathResult(appState.activeGame.appendDigit(pIdx, Number(b.dataset.mathDigit), Date.now()), pIdx);
-    });
+    }, SPLIT_NUMPAD_COOLDOWN_MS);
   });
   main.querySelectorAll('[data-math-back]').forEach((b) => {
     const pIdx = Number(b.dataset.mathBack);
@@ -3041,7 +3286,7 @@ function bindViewEvents() {
       soundManager.playClick();
       appState.activeGame.backspaceDigit(pIdx);
       if (!syncMathNumpadDisplay(pIdx)) render();
-    });
+    }, SPLIT_NUMPAD_COOLDOWN_MS);
   });
   main.querySelectorAll('[data-math-clear]').forEach((b) => {
     const pIdx = Number(b.dataset.mathClear);
@@ -3049,7 +3294,7 @@ function bindViewEvents() {
       soundManager.playClick();
       appState.activeGame.clearDigits(pIdx);
       if (!syncMathNumpadDisplay(pIdx)) render();
-    });
+    }, SPLIT_NUMPAD_COOLDOWN_MS);
   });
   main.querySelectorAll('[data-lexi-opt]').forEach((b) => {
     const pIdx = Number(b.dataset.player);

@@ -606,30 +606,43 @@ export class OnlineMultiplayerService {
     }
   }
 
-  // Authoritative atomic quiz round winner claim (prevents score divergence on simultaneous answers)
+  // Authoritative atomic quiz round winner claim (applyLocally: false prevents unconfirmed optimistic score divergence on simultaneous taps)
   async claimQuizRound(code, matchSeq, roundIdx, playerIndex) {
-    if (!this.db || !this.sdk || !code) return { ok: false, won: false };
+    if (!this.db || !this.sdk || !code) return { ok: false, won: false, winner: null };
     try {
       if (!this._isSocketConnected) await this.ensureConnected();
       const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
       const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundIdx}`);
       const txRes = await withTimeout(
-        runTransaction(roundRef, (current) => {
-          if (current !== null && current.matchSeq === matchSeq) {
-            return; // Already claimed for this match
-          }
-          return {
-            matchSeq,
-            roundIdx,
-            playerIndex,
-            uid: this.user.uid,
-            ts: serverTimestamp(),
-          };
-        })
+        runTransaction(
+          roundRef,
+          (current) => {
+            if (current !== null && current.matchSeq === matchSeq) {
+              return; // Already claimed on server for this match
+            }
+            return {
+              matchSeq,
+              roundIdx,
+              playerIndex,
+              uid: this.user.uid,
+              ts: serverTimestamp(),
+            };
+          },
+          { applyLocally: false }
+        )
       );
-      return { ok: true, won: txRes.committed, winner: txRes.snapshot?.val() || null };
+      const val = txRes.snapshot?.val() || null;
+      const validWinner =
+        val && val.matchSeq === matchSeq && (val.playerIndex === 0 || val.playerIndex === 1)
+          ? val
+          : null;
+      return {
+        ok: Boolean(validWinner),
+        won: Boolean(txRes.committed && validWinner && validWinner.playerIndex === playerIndex),
+        winner: validWinner,
+      };
     } catch {
-      return { ok: false, won: false };
+      return { ok: false, won: false, winner: null };
     }
   }
 
