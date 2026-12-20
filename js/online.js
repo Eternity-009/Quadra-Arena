@@ -611,9 +611,13 @@ export class OnlineMultiplayerService {
     if (!this.db || !this.sdk || !code) return { ok: false, won: false, winner: null };
     try {
       if (!this._isSocketConnected) await this.ensureConnected();
+      const seqNum = Number(matchSeq);
+      const roundNum = Number(roundIdx);
+      if (!Number.isInteger(seqNum) || seqNum < 1 || !Number.isInteger(roundNum) || roundNum < 0) {
+        return { ok: false, won: false, winner: null };
+      }
       const { ref, runTransaction, serverTimestamp } = this.sdk.dbMod;
-      const seqNum = Math.max(1, Number(matchSeq) || 1);
-      const roundKey = String(seqNum * 1000 + Number(roundIdx));
+      const roundKey = String(seqNum * 1000 + roundNum);
       const roundRef = ref(this.db, `rooms/${code}/roundWinners/${roundKey}`);
       const txRes = await withTimeout(
         runTransaction(
@@ -624,7 +628,7 @@ export class OnlineMultiplayerService {
             }
             return {
               matchSeq: seqNum,
-              roundIdx: Number(roundIdx),
+              roundIdx: roundNum,
               playerIndex,
               uid: this.user.uid,
               ts: serverTimestamp(),
@@ -635,7 +639,7 @@ export class OnlineMultiplayerService {
       );
       const val = txRes.snapshot?.val() || null;
       const validWinner =
-        val && val.matchSeq === matchSeq && (val.playerIndex === 0 || val.playerIndex === 1)
+        val && val.matchSeq === seqNum && (val.playerIndex === 0 || val.playerIndex === 1)
           ? val
           : null;
       return {
