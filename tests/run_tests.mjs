@@ -67,6 +67,13 @@ await test('MathBlitz isolates P1/P2 locks and rejects invalid player indices', 
   assert.equal(g.backspaceDigit(-1), '');
   assert.equal(g.clearDigits(3), '');
 
+  // Invalid digits must be rejected without mutating typed state
+  const prevTyped = g.typed[0];
+  for (const bad of [-1, 10, 12, 1.5, NaN, Infinity, '5', '', null, undefined]) {
+    assert.equal(g.appendDigit(0, bad, now).accepted, false, `Expected rejection for digit: ${String(bad)}`);
+    assert.equal(g.typed[0], prevTyped, `State mutated on invalid digit: ${String(bad)}`);
+  }
+
   const r1 = g.submitAnswer(0, wrong, now);
   const r2 = g.submitAnswer(1, g.currentQuestion.answer, now);
   assert.equal(r1.accepted && !r1.correct, true);
@@ -116,6 +123,25 @@ await test('Online claimQuizRound enforces applyLocally:false and strict write-o
   const guest = new OnlineMultiplayerService();
   host.db = {}; host._isSocketConnected = true; host.user = { uid: 'host_u' }; host.sdk = makeStrictSdk();
   guest.db = {}; guest._isSocketConnected = true; guest.user = { uid: 'guest_u' }; guest.sdk = makeStrictSdk();
+
+  // Missing / invalid matchSeq or roundIdx must be rejected before defaulting to 1
+  for (const badSeq of [undefined, null, 0, -1, 1.5, NaN, 'abc']) {
+    const r = await host.claimQuizRound('TEST13', badSeq, 0, 0);
+    assert.equal(r.ok, false, `Expected rejection for matchSeq: ${String(badSeq)}`);
+    assert.equal(r.won, false);
+  }
+  for (const badPlayer of [-1, 2, 99, '0', null, undefined]) {
+    const r = await host.claimQuizRound('TEST13', 1, 0, badPlayer);
+    assert.equal(r.ok, false, `Expected rejection for playerIndex: ${String(badPlayer)}`);
+    assert.equal(r.won, false);
+  }
+  assert.equal(store.size, 0, 'No RTDB write should happen for invalid matchSeq or playerIndex');
+
+  // Numeric string matchSeq ('9') must normalize cleanly and compare against seqNum (9)
+  const strTx = await host.claimQuizRound('TEST13', '9', 0, 0);
+  assert.equal(strTx.ok, true);
+  assert.equal(strTx.won, true);
+  assert.equal(strTx.winner.matchSeq, 9);
 
   for (let seq = 1; seq <= 5; seq++) {
     const hs = [0, 0], gs = [0, 0];
