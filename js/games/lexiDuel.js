@@ -388,11 +388,17 @@ export class LexiDuelGame {
     return this.currentQuestion;
   }
 
+  _isValidPlayer(playerIndex) {
+    return playerIndex === 0 || playerIndex === 1;
+  }
+
   isPlayerLocked(playerIndex, nowMs = Date.now()) {
+    if (!this._isValidPlayer(playerIndex)) return true;
     return nowMs < this.lockUntil[playerIndex];
   }
 
   submitAnswer(playerIndex, chosenOption, nowMs = Date.now()) {
+    if (!this._isValidPlayer(playerIndex)) return { accepted: false, reason: 'Invalid player' };
     if (this.winner !== null) return { accepted: false, reason: 'Match finished' };
     if (this.isPlayerLocked(playerIndex, nowMs)) {
       return { accepted: false, locked: true, reason: 'Cooldown active' };

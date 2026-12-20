@@ -275,11 +275,17 @@ export class MathBlitzGame {
     return this.currentQuestion;
   }
 
+  _isValidPlayer(playerIndex) {
+    return playerIndex === 0 || playerIndex === 1;
+  }
+
   isPlayerLocked(playerIndex, nowMs = Date.now()) {
+    if (!this._isValidPlayer(playerIndex)) return true;
     return nowMs < this.lockUntil[playerIndex];
   }
 
   appendDigit(playerIndex, digit, nowMs = Date.now()) {
+    if (!this._isValidPlayer(playerIndex)) return { accepted: false, reason: 'Invalid player' };
     if (this.winner !== null || this.isPlayerLocked(playerIndex, nowMs)) {
       return { accepted: false, locked: true };
     }
@@ -298,16 +304,19 @@ export class MathBlitzGame {
   }
 
   backspaceDigit(playerIndex) {
+    if (!this._isValidPlayer(playerIndex)) return '';
     this.typed[playerIndex] = this.typed[playerIndex].slice(0, -1);
     return this.typed[playerIndex];
   }
 
   clearDigits(playerIndex) {
+    if (!this._isValidPlayer(playerIndex)) return '';
     this.typed[playerIndex] = '';
     return '';
   }
 
   submitAnswer(playerIndex, value, nowMs = Date.now()) {
+    if (!this._isValidPlayer(playerIndex)) return { accepted: false, reason: 'Invalid player' };
     if (this.winner !== null) return { accepted: false, reason: 'Match finished' };
     if (this.isPlayerLocked(playerIndex, nowMs)) {
       return { accepted: false, locked: true, reason: 'Cooldown active' };
