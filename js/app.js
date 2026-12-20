@@ -903,25 +903,67 @@ function renderPlayView() {
 
 /* ---------- BOARDS (TIC-TAC-TOE, ULTIMATE, DOT DASH) ---------- */
 
+function isNeonXOTheme() {
+  return themeEngine.activeThemeId === 'neon_brick_glow';
+}
+
+function renderNeonXOInner(playerIdx) {
+  if (playerIdx === 0) {
+    return `
+      <g stroke-linecap="round" fill="none">
+        <line x1="14" y1="14" x2="50" y2="50" stroke="#2563eb" stroke-width="11" opacity="0.55"/>
+        <line x1="50" y1="14" x2="14" y2="50" stroke="#2563eb" stroke-width="11" opacity="0.55"/>
+        <line x1="14" y1="14" x2="50" y2="50" stroke="#38bdf8" stroke-width="6.5"/>
+        <line x1="50" y1="14" x2="14" y2="50" stroke="#38bdf8" stroke-width="6.5"/>
+        <line x1="14" y1="14" x2="50" y2="50" stroke="#f0f9ff" stroke-width="2.6"/>
+        <line x1="50" y1="14" x2="14" y2="50" stroke="#f0f9ff" stroke-width="2.6"/>
+      </g>
+    `;
+  }
+  return `
+    <g fill="none">
+      <circle cx="32" cy="32" r="20" stroke="#dc2626" stroke-width="11" opacity="0.55"/>
+      <circle cx="32" cy="32" r="20" stroke="#ff3b5c" stroke-width="6.5"/>
+      <circle cx="32" cy="32" r="20" stroke="#fff1f2" stroke-width="2.6"/>
+    </g>
+  `;
+}
+
+function renderNeonXOHTML(playerIdx, { size = 64, className = '' } = {}) {
+  const cls = playerIdx === 0 ? 'xo-p1' : 'xo-p2';
+  return `<svg class="neon-xo-svg ${cls} ${className}" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">${renderNeonXOInner(playerIdx)}</svg>`;
+}
+
 function renderBeastTacBoard() {
   const game = appState.activeGame;
   const cfg = appState.matchConfig;
   const p = profileManager.profile;
   const winSet = new Set(game.winLine || []);
   const vanishIdx = game.getNextVanishingIndex(game.currentPlayer);
+  const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
+  const neonMode = isNeonXOTheme();
+  const p1Color = getMascot(cfg.p1Mascot)?.primary || '#38bdf8';
+  const p2Color = getMascot(cfg.p2Mascot)?.primary || '#ff3b5c';
 
   const cells = game.board
     .map((val, idx) => {
-      const cls = val === 0 ? 'p1' : val === 1 ? 'p2' : '';
+      const isMine = val !== null && val === myIdx;
+      const isOpp = val !== null && val !== myIdx;
+      const glowColor = val === 0 ? p1Color : val === 1 ? p2Color : '';
+      const cls = neonMode
+        ? (val === 0 ? 'neon-xo-cell xo-p1' : val === 1 ? 'neon-xo-cell xo-p2' : '')
+        : (isMine ? 'my-glow-cell' : isOpp ? 'opp-clean-cell' : '');
+      const styleAttr = !neonMode && isMine ? ` style="--char-glow:${glowColor};"` : '';
       const isWin = winSet.has(idx) ? 'win-cell' : '';
       const isVanish = vanishIdx === idx ? 'vanishing' : '';
       const isNew = game.lastMove === idx ? 'pop-in' : '';
       const content =
-        val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 64, skinId: p.skinId, className: isNew })
-        : val === 1 ? renderMascotHTML(cfg.p2Mascot, { size: 64, className: isNew })
-        : '';
+        val === null ? ''
+        : neonMode ? renderNeonXOHTML(val, { size: 64, className: isNew })
+        : val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew })
+        : renderMascotHTML(cfg.p2Mascot, { size: 64, skinId: isMine ? p.skinId : 'classic', className: isNew });
       const disabled = val !== null || game.winner !== null || (cfg.vsAI && game.currentPlayer === 1) || (appState.online.active && game.currentPlayer !== appState.online.myPlayerIdx);
-      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}" data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}</button>`;
+      return `<button type="button" class="beast-cell ${cls} ${isWin} ${isVanish}"${styleAttr} data-bt-cell="${idx}" ${disabled ? 'disabled' : ''}>${isVanish ? '<span class="vanish-badge">Next</span>' : ''}${content}</button>`;
     })
     .join('');
 
@@ -981,6 +1023,10 @@ function renderUltimateTacBoard() {
   const cfg = appState.matchConfig;
   const p = profileManager.profile;
   const outerWinSet = new Set(game.outerWinLine || []);
+  const myIdx = appState.online.active ? appState.online.myPlayerIdx : 0;
+  const neonMode = isNeonXOTheme();
+  const p1Color = getMascot(cfg.p1Mascot)?.primary || '#38bdf8';
+  const p2Color = getMascot(cfg.p2Mascot)?.primary || '#ff3b5c';
 
   const miniBoardsHtml = game.boards
     .map((cells, bIdx) => {
@@ -991,14 +1037,23 @@ function renderUltimateTacBoard() {
       const cellsHtml = cells
         .map((val, cIdx) => {
           const isLast = game.lastMove && game.lastMove.boardIdx === bIdx && game.lastMove.cellIdx === cIdx;
+          const isMine = val !== null && val === myIdx;
+          const isOpp = val !== null && val !== myIdx;
+          const glowColor = val === 0 ? p1Color : val === 1 ? p2Color : '';
+          const roleCls = neonMode ? '' : (isMine ? 'my-glow-cell' : isOpp ? 'opp-clean-cell' : '');
+          const styleAttr = !neonMode && isMine ? ` style="--char-glow:${glowColor};"` : '';
           const canClick = isTarget && val === null && !(cfg.vsAI && game.currentPlayer === 1) && (!appState.online.active || game.currentPlayer === appState.online.myPlayerIdx);
-          const content = val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 24, skinId: p.skinId }) : val === 1 ? renderMascotHTML(cfg.p2Mascot, { size: 24 }) : '';
-          return `<button type="button" class="mini-cell ${isLast ? 'last-move' : ''}" data-ut-b="${bIdx}" data-ut-c="${cIdx}" ${canClick ? '' : 'disabled'}>${content}</button>`;
+          const content =
+            val === null ? ''
+            : neonMode ? renderNeonXOHTML(val, { size: 24 })
+            : val === 0 ? renderMascotHTML(cfg.p1Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' })
+            : renderMascotHTML(cfg.p2Mascot, { size: 24, skinId: isMine ? p.skinId : 'classic' });
+          return `<button type="button" class="mini-cell ${roleCls} ${isLast ? 'last-move' : ''}"${styleAttr} data-ut-b="${bIdx}" data-ut-c="${cIdx}" ${canClick ? '' : 'disabled'}>${content}</button>`;
         })
         .join('');
       let overlay = '';
-      if (bWin === 0) overlay = `<div class="mini-overlay">${renderMascotHTML(cfg.p1Mascot, { size: 52, skinId: p.skinId })}</div>`;
-      else if (bWin === 1) overlay = `<div class="mini-overlay">${renderMascotHTML(cfg.p2Mascot, { size: 52 })}</div>`;
+      if (bWin === 0) overlay = `<div class="mini-overlay">${neonMode ? renderNeonXOHTML(0, { size: 52 }) : renderMascotHTML(cfg.p1Mascot, { size: 52, skinId: p.skinId })}</div>`;
+      else if (bWin === 1) overlay = `<div class="mini-overlay">${neonMode ? renderNeonXOHTML(1, { size: 52 }) : renderMascotHTML(cfg.p2Mascot, { size: 52 })}</div>`;
       else if (bWin === 'draw') overlay = `<div class="mini-overlay"><span class="draw-tag">DRAW</span></div>`;
       return `<div class="${boardCls}">${cellsHtml}${overlay}</div>`;
     })
@@ -1066,11 +1121,14 @@ function renderDotDashBoard() {
         const fill = owner === 0 ? 'var(--p1-bg)' : 'var(--p2-bg)';
         const stroke = owner === 0 ? 'var(--p1-color)' : 'var(--p2-color)';
         const mObj = owner === 0 ? p1M : p2M;
+        const neonMode = isNeonXOTheme();
         const iconPad = Math.max(4, Math.round(w * 0.14));
         const iconSz = Math.max(16, w - iconPad * 2);
         const uid = `dd_${r}_${c}_${owner}`;
+        const innerMarkup = neonMode ? renderNeonXOInner(owner) : mObj.renderSvg(uid);
+        const xoCls = neonMode ? (owner === 0 ? ' class="neon-xo-svg xo-p1"' : ' class="neon-xo-svg xo-p2"') : '';
         boxesSvg += `<rect x="${x}" y="${y}" width="${w}" height="${w}" rx="10" fill="${fill}" stroke="${stroke}" stroke-width="1.6"/>
-          <svg x="${x + iconPad}" y="${y + iconPad}" width="${iconSz}" height="${iconSz}" viewBox="0 0 64 64">${mObj.renderSvg(uid)}</svg>`;
+          <svg${xoCls} x="${x + iconPad}" y="${y + iconPad}" width="${iconSz}" height="${iconSz}" viewBox="0 0 64 64">${innerMarkup}</svg>`;
       }
     }
   }
